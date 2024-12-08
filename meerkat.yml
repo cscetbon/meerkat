@@ -1,0 +1,90 @@
+sources:
+  - type: file
+    path: $movie_file
+    format: # type would default to csv if $movie_file ends up with csv
+      filter: .Entity = "Movie"
+      load: |
+        # Automatically done depending on the chose source but can be overwritten
+        # msg = parse_json!("message")
+        . |= msg
+        del(.name); del(.born); del(.bornIn); del(.died); del(.Work); del(.role)
+        .id = record_id("movie", [.movieId])
+        .budget = to_int(.budget),
+        .countries = split(.countries, "|") ?? []
+        .imdbRating = to_float(.imdbRating)
+        .imdbVotes = to_int(.imdbVotes)
+        .languages = split(.languages, "|") ?? []
+        .revenue = to_int(.revenue)
+        .runtime = to_int(.runtime)
+        .year = to_int(.year)
+        + @
+
+        for_each(array!(.genres)) -> |_, value| {
+            genre.id = record_id("genre", [value])
+            + @genre
+            + @ -> in_genre -> @genre
+        }
+
+  - type: file
+    path: $movie_file
+    format:
+      filter: .Entity = "Person" 
+      load: |-
+        .id = record_id("person", [msg.tmdbId])
+        .imdbId = msg.imdbId
+        .bornIn = msg.bornIn
+        .name = msg.name
+        .bio = msg.bio
+        .poster = msg.poster
+        .url = msg.url
+        .born = msg.born
+        .died = msg.died
+        .tmdbId = msg.tmdbId
+        .born = row.born
+        .died = row.died
+        + @
+
+  - type: file
+    path: $movie_file
+    format:
+      filter: .Entity = "Join" && .Work = "Acting"
+      load: |-
+        .id = record_id("role", [msg.tmdbId, msg.movieId, msg.role])
+        .tmdbId = msg.tmdbId
+        .role = msg.role
+        .person.id = record_id("person", [.tmdbId])
+        .person.name = msg.tmdbName
+        .movie.id = record_id("movie", [msg.movieId])
+        + @
+        + @movie<-acted_in<-@person->played->@<-has_role<-@movie
+
+  - type: file
+    path: $movie_file
+    format:
+      filter: .Entity = "Join" && .Work = "Directing"
+      load: |-
+        person.id = record_id("person", [msg.tmdbId])
+        movie.id = record_id("movie", [msg.movieId])
+        + @person->directed->@movie
+
+  - type: file
+    path: $rating_file
+    format:
+      load: |-
+        .id = record_id("movie", [msg.movieId])
+        .user.id = record_id("user", [msg.userId])
+        .user.name = msg.name
+        .rating.id = record_id("rating", [msg.movieId, msg.userId, msg.rating])
+        .rating.rating = msg.rating
+        .rating.timestamp = to_int!(msg.timestamp)
+        + @
+        + @user
+        + @rating
+        + @<-rated<-@user->submitted->@rating<-has_rating<-@
+
+patterns:
+  - match: |-
+      /
+        m:Movie<-acted_in<-p:Person->directed->m:Movie
+        + p:Person->acted_and_directed->m:Movie
+      / -> m as movieId, m.title as Movie, p as personId, p.name as Actor
