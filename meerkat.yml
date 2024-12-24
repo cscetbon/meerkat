@@ -72,8 +72,7 @@ sources:
     format:
       load: |-
         .id = record_id("movie", [msg.movieId])
-        .user.id = record_id("user", [msg.userId])
-        .user.name = msg.name
+        .user = { "id": record_id("user", [msg.userId]), "name": msg.name }
         .rating.id = record_id("rating", [msg.movieId, msg.userId, msg.rating])
         .rating.rating = msg.rating
         .rating.timestamp = to_int!(msg.timestamp)
