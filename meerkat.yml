@@ -20,7 +20,7 @@ sources:
         + @
 
         for_each(array!(.genres)) -> |_, value| {
-            genre.id = record_id("genre", [value])
+            .genre.id = record_id("genre", [value])
             + @genre
             + @ -> in_genre -> @genre
         }
