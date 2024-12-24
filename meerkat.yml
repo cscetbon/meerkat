@@ -4,7 +4,7 @@ sources:
     format: # type would default to csv if $movie_file ends up with csv
       filter: .Entity = "Movie"
       load: |
-        # Automatically done depending on the chose source but can be overwritten
+        # Automatically done depending on the chosen source but can be overwritten
         # msg = parse_json!("message")
         . |= msg
         del(.name); del(.born); del(.bornIn); del(.died); del(.Work); del(.role)
