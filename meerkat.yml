@@ -31,17 +31,14 @@ sources:
       filter: .Entity = "Person" 
       load: |-
         .id = record_id("person", [msg.tmdbId])
-        .imdbId = msg.imdbId
+        .born = msg.born
         .bornIn = msg.bornIn
+        .died = msg.died
+        .imdbId = msg.imdbId
         .name = msg.name
-        .bio = msg.bio
         .poster = msg.poster
         .url = msg.url
-        .born = msg.born
-        .died = msg.died
         .tmdbId = msg.tmdbId
-        .born = row.born
-        .died = row.died
         + @
 
   - type: file
