@@ -80,6 +80,6 @@ sources:
 patterns:
   - match: |-
       /
-        m:Movie<-acted_in<-p:Person->directed->m:Movie
-        + p:Person->acted_and_directed->m:Movie
-      / -> m as movieId, m.title as Movie, p as personId, p.name as Actor
+        m:movie<-acted_in<-p:person->directed->m:movie
+        + p:person->acted_and_directed->m:movie
+      / -> m as movieId, m.title as movie, p as personId, p.name as actor
