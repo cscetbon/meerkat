@@ -28,7 +28,7 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity = "Person" 
+      filter: .Entity = "Person"
       load: |-
         .id = record_id("person", [msg.tmdbId])
         .born = msg.born
