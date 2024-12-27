@@ -46,23 +46,33 @@ sources:
     format:
       filter: .Entity = "Join" && .Work = "Acting"
       load: |-
-        .id = record_id("role", [msg.tmdbId, msg.movieId, msg.role])
+        .id = record_id("acted_in", [msg.tmdbId, msg.movieId, msg.role])
         .tmdbId = msg.tmdbId
         .role = msg.role
         .person.id = record_id("person", [.tmdbId])
         .person.name = msg.tmdbName
         .movie.id = record_id("movie", [msg.movieId])
-        + @
-        + @movie<-acted_in<-@person->played->@<-has_role<-@movie
+        + @person->@->@movie
+
+  # We could also write it that way but it adds more edges than we need
+  #     load: |-
+  #       .id = record_id("role", [msg.tmdbId, msg.movieId, msg.role])
+  #       .tmdbId = msg.tmdbId
+  #       .role = msg.role
+  #       .person.id = record_id("person", [.tmdbId])
+  #       .person.name = msg.tmdbName
+  #       .movie.id = record_id("movie", [msg.movieId])
+  #       + @
+  #       + @movie<-acted_in<-@person->played->@<-has_role<-@movie
 
   - type: file
     path: $movie_file
     format:
       filter: .Entity = "Join" && .Work = "Directing"
       load: |-
-        person.id = record_id("person", [msg.tmdbId])
+        .id = record_id("person", [msg.tmdbId])
         movie.id = record_id("movie", [msg.movieId])
-        + @person->directed->@movie
+        + @->directed->@movie
 
   - type: file
     path: $rating_file
