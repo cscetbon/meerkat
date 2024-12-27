@@ -1,3 +1,49 @@
+################################ Notes on the language #################################
+# ** In load **
+# Vertices must at least have an id field that is built using function record_id
+# Properties defined on a vertex are pushed with it but it does not include other vertices
+#   e.g pushing the node below would not include friend vertex
+#       .id = "p:alice"; .age = 25; .friend.id = "p:bob"; .friend.age = 28
+# @ means the current node which is at the root level e.g. an object with Id `person:123`
+# @movie is used to specify node movie which could have `movie:10` as its Id
+# + is used to create vertices or edges:
+#   + @person
+#   + @person->rated->@movie
+#   + @person->@rated->@movie # Needed to add properties on edge rated
+# And we can mix all those:
+#   + @
+#   + @<-rated<-user->submitted->rating<-has_rating<-@movie
+#   + @<-rated<-user->submitted->rating<-has_rating<-@
+#   + @<-rated<-user->@submitted->@rating
+# Edges can be created separately from vertices, just make sure you create them at some point
+#   Potentially in one load you have `+ @person->rated->@movie` and in another load you have `+ @person`
+#
+# ** In match **
+# m:movie means we match all vertices of type movie and alias them to m
+# If no return values are specified then all aliases are returned (all m values in our previous match)
+# We can specify return values using /../ -> .. syntax:
+#   (below are returned `p` and `kid` person vertices omitting movie vertices)
+#   /p:person->directed->m:movie<-acted_in<-p:person->parent_of->kid:person/ -> p, kid
+# If we specify the same alias multiple times, like `p` in the previous query, it means the corresponding vertices
+#   are identical
+# We can specify more than one edge or even match any edges:
+#   p1:person->(rated, disliked)->m:movie<-?->p2:person
+# We can specify more than one pattern and they're all tried one by one. For each of them we can specify or not
+# what is returned
+#   person->(rated, disliked)->m:movie # returns m
+#   /p1:person->(rated, disliked)->m:movie<-?->p2:person/ -> p1, m
+#   p1:person->disliked->m:movie<-liked->p2:person # returns p1, m, p2
+# We can apply filters on edges as well as vertices:
+#   (p:person WHERE birth_date >= "2000-01-01")->(directed WHERE award = "Oscar")->m:movie
+# We can use recursive matches to return planets having a province up to 2 steps down the `has` edge:
+#  p:planet.{..3}->has->province
+# We can also create relations and vertices on a match by placing them after the matches
+#   /
+#     p:person->directed->m:movie<-acted_in<-p:person
+#     + p->acted_and_directed->m
+#   / -> m, m.title as Movie, p, p.name as Actor
+########################################################################################
+
 sources:
   - type: file
     path: $movie_file
