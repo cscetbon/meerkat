@@ -124,14 +124,13 @@ sources:
     path: $rating_file
     format:
       load: |-
-        .id = record_id("rating", [msg.movieId, msg.userId, msg.rating])
+        .id = record_id("has_rated", [msg.movieId, msg.userId])
         .rating = msg.rating
         .timestamp = to_int!(msg.timestamp)
         .movie.id = record_id("movie", [msg.movieId])
         .user = { "id": record_id("user", [msg.userId]), "name": msg.name }
-        + @
         + @user
-        + @movie<-rated<-@user->submitted->@<-has_rating<-@movie
+        + @user->@->@movie
 
 patterns:
   # Below we create an edge `acted_and_directed` when a person acted and directed the same movie
