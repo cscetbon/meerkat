@@ -64,11 +64,15 @@ struct EdgeStruct {
 
 /*
   If receives @movie<-@acted_in<-@person
-    Errors out if movie.id, person.id
-    Looks up as well node acted_in
-        if it does not have an id then sets it to [movie.id, person.id]
+    Errors out if movie.id, person.id, acted_in or acted_in.id can't be found
     Then return
         RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
+  If receives @movie<-acted_in<-@person
+    Errors out if movie.id or person.id can't be found
+    if acted_in.id is not found then it sets it to [movie.id, person.id]
+    Then return
+        RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
+
  */
 #[inline]
 fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
@@ -105,7 +109,6 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
             .map_err(|_| format!("right vertex {} can't be found", edge_struct.right))?;
 
         let mut action_content = std::collections::HashMap::new();
-        action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
         let mut edge_name = edge_struct.action.clone();
 
         if edge_name.starts_with('@') {
@@ -124,6 +127,9 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
                 }
                 _ => { return Err(format!("node {} can be found", edge_struct.action).into()); }
             }
+        }
+        else {
+            action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
         }
 
         let relate = if edge.contains("<-") {
