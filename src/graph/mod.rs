@@ -111,8 +111,7 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
         let mut action_content = std::collections::HashMap::new();
         let mut edge_name = edge_struct.action.clone();
 
-        if edge_name.starts_with('@') {
-            // it's a node
+        if edge_name.starts_with('@') { // it's a node
             edge_name = edge_struct.action[1..].to_string();
             match extract_id(&root, &edge_name.parse::<OwnedValuePath>().unwrap())
                 .ok()
