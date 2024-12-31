@@ -72,7 +72,6 @@ struct EdgeStruct {
     if acted_in.id is not found then it sets it to [movie.id, person.id]
     Then return
         RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
-
  */
 #[inline]
 fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
@@ -113,21 +112,20 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
 
         if edge_name.starts_with('@') { // it's a node
             edge_name = edge_struct.action[1..].to_string();
-            match extract_id(&root, &edge_name.parse::<OwnedValuePath>().unwrap())
-                .ok()
-                .unwrap_or(Value::Null) {
-                Value::Object(content) => {
-                    action_content = content.into_iter().map(
-                        |(k, v)| (k.to_string(), v)
-                    ).collect::<std::collections::HashMap<_, _>>();
-                    if !action_content.contains_key("id") {
-                        return Err(format!("node {} does not have an id", edge_struct.action).into());
-                    }
+            let action_value = extract_id(&root, &edge_name.parse::<OwnedValuePath>().unwrap())
+            .unwrap_or(Value::Null);
+
+            if let Value::Object(content) = action_value {
+                action_content = content.into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<std::collections::HashMap<_, _>>();
+                if !action_content.contains_key("id") {
+                    return Err(format!("node {} does not have an id", edge_struct.action).into());
                 }
-                _ => { return Err(format!("node {} can be found", edge_struct.action).into()); }
+            } else {
+                return Err(format!("node {} cannot be found", edge_struct.action).into());
             }
-        }
-        else {
+        } else {
             action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
         }
 
