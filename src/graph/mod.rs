@@ -1,6 +1,9 @@
 use lazy_static::lazy_static;
 use regex::Regex;
-use vrl::{path::{OwnedTargetPath, OwnedValuePath}, prelude::*};
+use vrl::{
+    path::{OwnedTargetPath, OwnedValuePath},
+    prelude::*,
+};
 
 lazy_static! {
     static ref RE_EDGE: Regex = Regex::new(r"((?:@\w+|@|\w+)|(?:->|<-))").unwrap();
@@ -15,22 +18,82 @@ lazy_static! {
      @<-has_role<-@movie,
    ]
 */
-fn get_edges(something: String) -> Vec<String> {
-    let parts: Vec<String> = RE_EDGE.captures_iter(&something)
-        .map(|c| c.extract())
-        .map(|(_, [entity])| entity.to_string())
+fn get_edges(something: String) -> Result<Vec<String>, String> {
+    let parts: Vec<String> = RE_EDGE
+        .captures_iter(&something)
+        .map(|c| c.get(0).unwrap().as_str().to_string())
         .collect();
+
+    if parts.len() % 4 != 1 {
+        return Err(format!(
+            "Invalid number of elements in the input string {something}"
+        ));
+    }
+    for i in (1..parts.len()).step_by(4) {
+        if parts[i] != parts[i + 2] {
+            return Err(format!(
+                "Mixed direction of edges in the input string {something}"
+            ));
+        }
+    }
     let mut edges = Vec::new();
     let mut i = 0;
 
     while i + 4 < parts.len() {
-        edges.push(
-            format!("{}{}{}{}{}", parts[i], parts[i + 1], parts[i + 2], parts[i + 3], parts[i + 4])
-        );
+        edges.push(format!(
+            "{}{}{}{}{}",
+            parts[i],
+            parts[i + 1],
+            parts[i + 2],
+            parts[i + 3],
+            parts[i + 4]
+        ));
         i += 4;
     }
 
-    edges
+    Ok(edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_edges() {
+        let input = "@movie<-@acted_in<-@person->played->@<-has_role<-@movie".to_string();
+        let expected = vec![
+            "@movie<-@acted_in<-@person".to_string(),
+            "@person->played->@".to_string(),
+            "@<-has_role<-@movie".to_string(),
+        ];
+        assert_eq!(get_edges(input), Ok(expected));
+
+        let input = "@a->@b->@c->@d->@e".to_string();
+        let expected = vec!["@a->@b->@c".to_string(), "@c->@d->@e".to_string()];
+        assert_eq!(get_edges(input), Ok(expected));
+
+        let input = "@a<-@b<-@c<-@d<-@e".to_string();
+        let expected = vec!["@a<-@b<-@c".to_string(), "@c<-@d<-@e".to_string()];
+        assert_eq!(get_edges(input), Ok(expected));
+
+        let input = "@a->@b".to_string();
+        assert_eq!(
+            get_edges(input),
+            Err("Invalid number of elements in the input string @a->@b".to_string())
+        );
+
+        let input = "@a->@b->@c<-@d".to_string();
+        assert_eq!(
+            get_edges(input),
+            Err("Invalid number of elements in the input string @a->@b->@c<-@d".to_string())
+        );
+
+        let input = "@a->@b<-@c<-@d->@e".to_string();
+        assert_eq!(
+            get_edges(input),
+            Err("Mixed direction of edges in the input string @a->@b<-@c<-@d->@e".to_string())
+        );
+    }
 }
 
 fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {
@@ -55,7 +118,6 @@ fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {
     Ok(Value::Array(events))
 }
 
-
 struct RelateEdge {
     left: String,
     action: String,
@@ -63,19 +125,19 @@ struct RelateEdge {
 }
 
 /*
-  If receives @movie<-@acted_in<-@person
-    Errors out if movie.id, person.id, acted_in or acted_in.id can't be found
-    Then return
-        RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
-  If receives @movie<-acted_in<-@person
-    Errors out if movie.id or person.id can't be found
-    if acted_in.id is not found then it sets it to [movie.id, person.id]
-    Then return
-        RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
- */
+ If receives @movie<-@acted_in<-@person
+   Errors out if movie.id, person.id, acted_in or acted_in.id can't be found
+   Then return
+       RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
+ If receives @movie<-acted_in<-@person
+   Errors out if movie.id or person.id can't be found
+   if acted_in.id is not found then it sets it to [movie.id, person.id]
+   Then return
+       RELATE {{movie.id}}<-acted_in<-{{person.id}} CONTENT {...acted_in}
+*/
 #[inline]
 fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
-    let edges = get_edges(value.to_string());
+    let edges = get_edges(value.to_string())?;
 
     let root = ctx
         .target()
@@ -89,7 +151,8 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
         let relate_edge = parse_edge(&edge)?;
         let left_id = get_vertex_id(&root, &relate_edge.left)?;
         let right_id = get_vertex_id(&root, &relate_edge.right)?;
-        let (action_content, action_name) = get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
+        let (action_content, action_name) =
+            get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
 
         let relate = format_relate(&edge, &left_id, &right_id, &action_content, &action_name);
         results.push(relate);
@@ -99,10 +162,7 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
 }
 
 fn parse_edge(edge: &str) -> Result<RelateEdge, String> {
-    let parts: Vec<&str> = RE_PARTS_REGEX
-        .find_iter(edge)
-        .map(|m| m.as_str())
-        .collect();
+    let parts: Vec<&str> = RE_PARTS_REGEX.find_iter(edge).map(|m| m.as_str()).collect();
     if parts.len() != 3 {
         return Err(format!("Invalid edge format: {}", edge));
     }
@@ -115,8 +175,13 @@ fn parse_edge(edge: &str) -> Result<RelateEdge, String> {
 }
 
 fn get_vertex_id(root: &Value, vertex: &str) -> Result<Value, String> {
-    extract_id(root, &format!("{}.id", &vertex[1..]).parse::<OwnedValuePath>().unwrap())
-        .map_err(|_| format!("vertex {} can't be found", vertex))
+    extract_id(
+        root,
+        &format!("{}.id", &vertex[1..])
+            .parse::<OwnedValuePath>()
+            .unwrap(),
+    )
+    .map_err(|_| format!("vertex {} can't be found", vertex))
 }
 
 fn get_action_content(
@@ -134,7 +199,8 @@ fn get_action_content(
             .unwrap_or(Value::Null);
 
         if let Value::Object(content) = action_value {
-            action_content = content.into_iter()
+            action_content = content
+                .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
                 .collect::<std::collections::HashMap<_, _>>();
             if !action_content.contains_key("id") {
@@ -144,11 +210,13 @@ fn get_action_content(
             return Err(format!("vertex @{} can't be found", action));
         }
     } else {
-        action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
+        action_content.insert(
+            "id".to_string(),
+            format!("[{}, {}]", left_id, right_id).into(),
+        );
     }
 
     Ok((action_content, action_name))
-
 }
 
 fn format_relate(
@@ -159,9 +227,15 @@ fn format_relate(
     action_name: &str,
 ) -> String {
     if edge.contains("<-") {
-        format!("RELATE {left_id}<-{}<-{right_id} CONTENT {:?}", action_name, action_content)
+        format!(
+            "RELATE {left_id}<-{}<-{right_id} CONTENT {:?}",
+            action_name, action_content
+        )
     } else {
-        format!("RELATE {left_id}->{}->{right_id} CONTENT {:?}", action_name, action_content)
+        format!(
+            "RELATE {left_id}->{}->{right_id} CONTENT {:?}",
+            action_name, action_content
+        )
     }
 }
 
@@ -174,13 +248,11 @@ impl Function for CreateEdges {
     }
 
     fn parameters(&self) -> &'static [Parameter] {
-        &[
-            Parameter {
-                keyword: "value",
-                kind: kind::BYTES,
-                required: true,
-            },
-        ]
+        &[Parameter {
+            keyword: "value",
+            kind: kind::BYTES,
+            required: true,
+        }]
     }
 
     fn examples(&self) -> &'static [Example] {
