@@ -56,7 +56,7 @@ fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {
 }
 
 
-struct EdgeStruct {
+struct RelateEdge {
     left: String,
     action: String,
     right: String,
@@ -86,19 +86,19 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
     let mut results = Vec::new();
 
     for edge in edges {
-        let edge_struct = parse_edge(&edge)?;
-        let left_id = get_vertex_id(&root, &edge_struct.left)?;
-        let right_id = get_vertex_id(&root, &edge_struct.right)?;
-        let action_content = get_action_content(&root, &edge_struct.action, &left_id, &right_id)?;
+        let relate_edge = parse_edge(&edge)?;
+        let left_id = get_vertex_id(&root, &relate_edge.left)?;
+        let right_id = get_vertex_id(&root, &relate_edge.right)?;
+        let action_content = get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
 
-        let relate = format_relate(&edge, &edge_struct, &left_id, &right_id, &action_content);
+        let relate = format_relate(&edge, &relate_edge, &left_id, &right_id, &action_content);
         results.push(relate);
     }
 
     Ok(Value::Null)
 }
 
-fn parse_edge(edge: &str) -> Result<EdgeStruct, String> {
+fn parse_edge(edge: &str) -> Result<RelateEdge, String> {
     let parts: Vec<&str> = RE_PARTS_REGEX
         .find_iter(edge)
         .map(|m| m.as_str())
@@ -107,7 +107,7 @@ fn parse_edge(edge: &str) -> Result<EdgeStruct, String> {
         return Err(format!("Invalid edge format: {}", edge));
     }
 
-    Ok(EdgeStruct {
+    Ok(RelateEdge {
         left: parts[0].to_string(),
         action: parts[1].to_string(),
         right: parts[2].to_string(),
@@ -152,7 +152,7 @@ fn get_action_content(
 
 fn format_relate(
     edge: &str,
-    edge_struct: &EdgeStruct,
+    relate_edge: &RelateEdge,
     left_id: &Value,
     right_id: &Value,
     action_content: &std::collections::HashMap<String, Value>,
@@ -160,12 +160,12 @@ fn format_relate(
     if edge.contains("<-") {
         format!(
             "RELATE {left_id}<-{}<-{right_id} CONTENT {:?}",
-            edge_struct.action, action_content
+            relate_edge.action, action_content
         )
     } else {
         format!(
             "RELATE {left_id}->{}->{right_id} CONTENT {:?}",
-            edge_struct.action, action_content
+            relate_edge.action, action_content
         )
     }
 }
