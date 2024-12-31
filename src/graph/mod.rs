@@ -186,50 +186,56 @@ impl Function for CreateEdges {
     fn examples(&self) -> &'static [Example] {
         &[
             Example {
-                title: "returns deleted field",
-                source: r#"del({"foo": "bar"}.foo)"#,
-                result: Ok("bar"),
-            },
-            Example {
-                title: "returns null for unknown field",
-                source: r#"del({"foo": "bar"}.baz)"#,
-                result: Ok("null"),
-            },
-            Example {
-                title: "external target",
+                title: "Missing left vertex",
                 source: indoc! {r#"
-                    . = { "foo": true, "bar": 10 }
-                    del(.foo)
-                    .
+                    . = {"person": {"id": "2"}, "acted_in": {"id": "3"}}
+                    create_edges("@movie<-acted_in<-@person")
                 "#},
-                result: Ok(r#"{ "bar": 10 }"#),
+                result: Err("vertex @movie can't be found"),
             },
             Example {
-                title: "variable",
+                title: "Missing right vertex",
                 source: indoc! {r#"
-                    var = { "foo": true, "bar": 10 }
-                    del(var.foo)
-                    var
+                    . = {"movie": {"id": "1"}}
+                    create_edges("@movie<-acted_in<-@person")
                 "#},
-                result: Ok(r#"{ "bar": 10 }"#),
+                result: Err("vertex @person can't be found"),
             },
             Example {
-                title: "delete object field",
+                title: "@movie<-acted_in<-@person",
                 source: indoc! {r#"
-                    var = { "foo": {"nested": true}, "bar": 10 }
-                    del(var.foo.nested, false)
-                    var
+                    . = {"movie": {"id": "1"}, "person": {"id": "2"}}
+                    create_edges("@movie<-acted_in<-@person")
                 "#},
-                result: Ok(r#"{ "foo": {}, "bar": 10 }"#),
+                result: Ok(r#"{"movie": {"id": "1"}, "person": {"id": "2"}, "_sql": [
+                    "RELATE movie:1<-acted_in<-person:2 CONTENT {"id": ["1", "2"]}"
+                ]}"#),
             },
             Example {
-                title: "compact object field",
+                title: "failing @movie<-@acted_in<-@person",
                 source: indoc! {r#"
-                    var = { "foo": {"nested": true}, "bar": 10 }
-                    del(var.foo.nested, true)
-                    var
+                    . = {"movie": {"id": "1"}, "person": {"id": "2"}}
+                    create_edges("@movie<-@acted_in<-@person")
                 "#},
-                result: Ok(r#"{ "bar": 10 }"#),
+                result: Err("vertex @acted_in can't be found"),
+            },
+            Example {
+                title: "@movie<-@acted_in<-@person",
+                source: indoc! {r#"
+                    . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {}}
+                    create_edges("@movie<-acted_in<-@person")
+                "#},
+                result: Err("vertex @acted_in does not have an id"),
+            },
+            Example {
+                title: "@movie<-@acted_in<-@person",
+                source: indoc! {r#"
+                    . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {"id": "3"}}
+                    create_edges("@movie<-acted_in<-@person")
+                "#},
+                result: Ok(r#"{"movie": {"id": "1"}, "person": {"id": "2"}, "_sql": [
+                    "RELATE movie:1<-acted_in<-person:2 CONTENT {"id": "3"}"
+                ]}"#),
             },
         ]
     }
