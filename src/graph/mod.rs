@@ -86,58 +86,88 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
     let mut results = Vec::new();
 
     for edge in edges {
-        let parts: Vec<&str> = RE_PARTS_REGEX
-            .find_iter(&edge)
-            .map(|m| m.as_str())
-            .collect();
-        if parts.len() != 3 {
-            return Err(format!("Invalid edge format: {}", edge).into());
-        }
+        let edge_struct = parse_edge(&edge)?;
+        let left_id = get_vertex_id(&root, &edge_struct.left)?;
+        let right_id = get_vertex_id(&root, &edge_struct.right)?;
+        let action_content = get_action_content(&root, &edge_struct.action, &left_id, &right_id)?;
 
-        let edge_struct = EdgeStruct {
-            left: parts[0].to_string(),
-            action: parts[1].to_string(),
-            right: parts[2].to_string(),
-        };
-
-        // left and right are nodes so we need to remove the starting `@` when we look them up
-        let left_id = extract_id(&root, &format!("{}.id", &edge_struct.left[1..]).parse::<OwnedValuePath>().unwrap())
-            .map_err(|_| format!("left vertex {} can't be found", edge_struct.left))?;
-
-        let right_id = extract_id(&root, &format!("{}.id", &edge_struct.right[1..]).parse::<OwnedValuePath>().unwrap())
-            .map_err(|_| format!("right vertex {} can't be found", edge_struct.right))?;
-
-        let mut action_content = std::collections::HashMap::new();
-        let mut edge_name = edge_struct.action.clone();
-
-        if edge_name.starts_with('@') { // it's a node
-            edge_name = edge_struct.action[1..].to_string();
-            let action_value = extract_id(&root, &edge_name.parse::<OwnedValuePath>().unwrap())
-            .unwrap_or(Value::Null);
-
-            if let Value::Object(content) = action_value {
-                action_content = content.into_iter()
-                    .map(|(k, v)| (k.to_string(), v))
-                    .collect::<std::collections::HashMap<_, _>>();
-                if !action_content.contains_key("id") {
-                    return Err(format!("node {} does not have an id", edge_struct.action).into());
-                }
-            } else {
-                return Err(format!("node {} cannot be found", edge_struct.action).into());
-            }
-        } else {
-            action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
-        }
-
-        let relate = if edge.contains("<-") {
-            format!("RELATE {left_id}<-{}<-{right_id} CONTENT {:?}", edge_name, action_content)
-        } else {
-            format!("RELATE {left_id}->{}->{right_id} CONTENT {:?}", edge_name, action_content)
-        };
+        let relate = format_relate(&edge, &edge_struct, &left_id, &right_id, &action_content);
         results.push(relate);
     }
 
     Ok(Value::Null)
+}
+
+fn parse_edge(edge: &str) -> Result<EdgeStruct, String> {
+    let parts: Vec<&str> = RE_PARTS_REGEX
+        .find_iter(edge)
+        .map(|m| m.as_str())
+        .collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid edge format: {}", edge));
+    }
+
+    Ok(EdgeStruct {
+        left: parts[0].to_string(),
+        action: parts[1].to_string(),
+        right: parts[2].to_string(),
+    })
+}
+
+fn get_vertex_id(root: &Value, vertex: &str) -> Result<Value, String> {
+    extract_id(root, &format!("{}.id", &vertex[1..]).parse::<OwnedValuePath>().unwrap())
+        .map_err(|_| format!("vertex {} can't be found", vertex))
+}
+
+fn get_action_content(
+    root: &Value,
+    action: &str,
+    left_id: &Value,
+    right_id: &Value,
+) -> Result<std::collections::HashMap<String, Value>, String> {
+    let mut action_content = std::collections::HashMap::new();
+    let mut action_name = action.to_string();
+
+    if action_name.starts_with('@') {
+        action_name = action[1..].to_string();
+        let action_value = extract_id(root, &action_name.parse::<OwnedValuePath>().unwrap())
+            .unwrap_or(Value::Null);
+
+        if let Value::Object(content) = action_value {
+            action_content = content.into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<std::collections::HashMap<_, _>>();
+            if !action_content.contains_key("id") {
+                return Err(format!("node {} does not have an id", action));
+            }
+        } else {
+            return Err(format!("node {} cannot be found", action));
+        }
+    } else {
+        action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
+    }
+
+    Ok(action_content)
+}
+
+fn format_relate(
+    edge: &str,
+    edge_struct: &EdgeStruct,
+    left_id: &Value,
+    right_id: &Value,
+    action_content: &std::collections::HashMap<String, Value>,
+) -> String {
+    if edge.contains("<-") {
+        format!(
+            "RELATE {left_id}<-{}<-{right_id} CONTENT {:?}",
+            edge_struct.action, action_content
+        )
+    } else {
+        format!(
+            "RELATE {left_id}->{}->{right_id} CONTENT {:?}",
+            edge_struct.action, action_content
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
