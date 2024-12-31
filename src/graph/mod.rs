@@ -89,9 +89,9 @@ fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
         let relate_edge = parse_edge(&edge)?;
         let left_id = get_vertex_id(&root, &relate_edge.left)?;
         let right_id = get_vertex_id(&root, &relate_edge.right)?;
-        let action_content = get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
+        let (action_content, action_name) = get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
 
-        let relate = format_relate(&edge, &relate_edge, &left_id, &right_id, &action_content);
+        let relate = format_relate(&edge, &left_id, &right_id, &action_content, &action_name);
         results.push(relate);
     }
 
@@ -124,7 +124,7 @@ fn get_action_content(
     action: &str,
     left_id: &Value,
     right_id: &Value,
-) -> Result<std::collections::HashMap<String, Value>, String> {
+) -> Result<(std::collections::HashMap<String, Value>, String), String> {
     let mut action_content = std::collections::HashMap::new();
     let mut action_name = action.to_string();
 
@@ -138,35 +138,30 @@ fn get_action_content(
                 .map(|(k, v)| (k.to_string(), v))
                 .collect::<std::collections::HashMap<_, _>>();
             if !action_content.contains_key("id") {
-                return Err(format!("node {} does not have an id", action));
+                return Err(format!("vertex @{} does not have an id", action));
             }
         } else {
-            return Err(format!("node {} cannot be found", action));
+            return Err(format!("vertex @{} can't be found", action));
         }
     } else {
         action_content.insert("id".to_string(), format!("[{}, {}]", left_id, right_id).into());
     }
 
-    Ok(action_content)
+    Ok((action_content, action_name))
+
 }
 
 fn format_relate(
     edge: &str,
-    relate_edge: &RelateEdge,
     left_id: &Value,
     right_id: &Value,
     action_content: &std::collections::HashMap<String, Value>,
+    action_name: &str,
 ) -> String {
     if edge.contains("<-") {
-        format!(
-            "RELATE {left_id}<-{}<-{right_id} CONTENT {:?}",
-            relate_edge.action, action_content
-        )
+        format!("RELATE {left_id}<-{}<-{right_id} CONTENT {:?}", action_name, action_content)
     } else {
-        format!(
-            "RELATE {left_id}->{}->{right_id} CONTENT {:?}",
-            relate_edge.action, action_content
-        )
+        format!("RELATE {left_id}->{}->{right_id} CONTENT {:?}", action_name, action_content)
     }
 }
 
