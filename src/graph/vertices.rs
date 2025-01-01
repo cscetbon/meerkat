@@ -6,53 +6,43 @@ use vrl::{
 fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
     let lookup_buf = path.path();
 
-    match path.target() {
-        expression::Target::External(prefix) => {
-            let root = ctx
-                .target()
-                .target_get(&OwnedTargetPath::root(*prefix))
-                .expect("must never fail")
-                .expect("always a value");
-            create_vertex_root(root, lookup_buf)
-        }
-        expression::Target::Internal(v) => {
-            let value = ctx.state().variable(v.ident()).unwrap_or(&Value::Null);
-            let root = value.get(&OwnedValuePath::root()).expect("always a value");
-            create_vertex_root(root, lookup_buf)
-        }
-        expression::Target::Container(expr) => {
-            let value = expr.resolve(ctx)?;
-            let root = value.get(&OwnedValuePath::root()).expect("always a value");
-            create_vertex_root(root, lookup_buf)
-        }
-        expression::Target::FunctionCall(expr) => {
-            let value = expr.resolve(ctx)?;
-            let root = value.get(&OwnedValuePath::root()).expect("always a value");
-            create_vertex_root(root, lookup_buf)
-        }
-    }
-}
-
-fn create_vertex_root(root: &Value, path: &OwnedValuePath) -> Resolved {
-    let mut trimmed = root.clone();
-    let values = trimmed
-        .remove(path, true)
-        .ok_or(ValueError::Expected {
+    if let expression::Target::External(prefix) = path.target() {
+        let root = ctx
+            .target()
+            .target_get(&OwnedTargetPath::root(*prefix))
+            .expect("must never fail")
+            .expect("always a value");
+        let vertex = root.get(lookup_buf).ok_or_else(|| ValueError::Expected {
             got: Kind::null(),
-            expected: Kind::array(Collection::any()),
-        })?
-        .try_array()?;
+            expected: Kind::object(Collection::any()),
+        })?;
+        let vertex = vertex.clone();
+        if let Value::Object(mut map) = vertex {
+            let id = map
+                .remove("id")
+                .ok_or_else(|| "vertex does not have an id")?;
+            let id = id.as_str().ok_or_else(|| "vertex id must be a string")?;
+            let sql = format!("CREATE {} CONTENT {:?}", id, map);
 
-    let events = values
-        .into_iter()
-        .map(|value| {
-            let mut event = trimmed.clone();
-            event.insert(path, value);
-            event
-        })
-        .collect::<Vec<_>>();
-
-    Ok(Value::Array(events))
+            let mut empty_array = Value::Array(vec![]);
+            let sql_entry = ctx
+                .target_mut()
+                .target_get_mut(&OwnedTargetPath::event(
+                    format!(".sql").parse::<OwnedValuePath>().unwrap(),
+                ))?
+                .unwrap_or(&mut empty_array);
+            if let Value::Array(ref mut arr) = sql_entry {
+                arr.push(Value::from(sql));
+                Ok(Value::Array(arr.clone()))
+            } else {
+                return Err("sql entry must be an array".into());
+            }
+        } else {
+            Err("vertex must be an object".into())
+        }
+    } else {
+        Err("only an existing path is expected".into())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,24 +64,32 @@ impl Function for CreateVertex {
     fn examples(&self) -> &'static [Example] {
         &[
             Example {
-                title: "external target",
+                title: "create vertex @movie",
                 source: indoc! {r#"
-                    . = {"hostname": "localhost", "events": [{"message": "hello"}, {"message": "world"}]}
-                    . = create_vertex(.events)
+                    .movie = {"id": "movie:1", "budget": 65000000, "revenue": 262797249, "year": 1995}
+                    create_vertex(.movie)
                 "#},
                 result: Ok(
-                    r#"[{"hostname": "localhost", "events": {"message": "hello"}}, {"hostname": "localhost", "events": {"message": "world"}}]"#,
+                    r#"{"movie": {"id": "movie:1", "budget": 65000000, "revenue": 262797249, "year": 1995}, "_sql": [
+                        "CREATE movie:1 CONTENT {"budget": 65000000, "revenue": 262797249, "year": 1995}"
+                    ]}"#,
                 ),
             },
             Example {
-                title: "variable target",
+                title: "fail to create vertex @movie without an id",
                 source: indoc! {r#"
-                    foo = {"hostname": "localhost", "events": [{"message": "hello"}, {"message": "world"}]}
-                    foo = create_vertex(foo.events)
+                    .movie = {"year": 1995}
+                    create_vertex(.movie)
                 "#},
-                result: Ok(
-                    r#"[{"hostname": "localhost", "events": {"message": "hello"}}, {"hostname": "localhost", "events": {"message": "world"}}]"#,
-                ),
+                result: Err("vertex @movie does not have an id"),
+            },
+            Example {
+                title: "fail to create vertex @movie if it's missing",
+                source: indoc! {r#"
+                    . = {}
+                    create_vertex(.movie)
+                "#},
+                result: Err("vertex @movie can't be found"),
             },
         ]
     }
@@ -131,57 +129,9 @@ impl FunctionExpression for CreateVertexFn {
         create_vertex(&self.path, ctx)
     }
 
-    fn type_def(&self, state: &state::TypeState) -> TypeDef {
-        use expression::Target;
-
-        match self.path.target() {
-            Target::External(prefix) => invert_array_at_path(
-                &TypeDef::from(state.external.kind(*prefix)),
-                self.path.path(),
-            ),
-            Target::Internal(v) => invert_array_at_path(&v.type_def(state), self.path.path()),
-            Target::FunctionCall(f) => invert_array_at_path(&f.type_def(state), self.path.path()),
-            Target::Container(c) => invert_array_at_path(&c.type_def(state), self.path.path()),
-        }
+    fn type_def(&self, _: &state::TypeState) -> TypeDef {
+        TypeDef::bytes().fallible()
     }
-}
-
-/// Assuming path points at an Array, this will take the typedefs for that array,
-/// And will remove it returning a set of it's elements.
-///
-/// For example the typedef for this object:
-/// `{ "a" => { "b" => [ { "c" => 2 }, { "c" => 3 } ] } }`
-///
-/// Is converted to a typedef for this array:
-/// `[ { "a" => { "b" => { "c" => 2 } } },
-///    { "a" => { "b" => { "c" => 3 } } },
-///  ]`
-///
-pub(crate) fn invert_array_at_path(typedef: &TypeDef, path: &OwnedValuePath) -> TypeDef {
-    let kind = typedef.kind().at_path(path);
-
-    let Some(mut array) = kind.into_array() else {
-        // Guaranteed fallible.
-        // This can't actually be set to "fallible", or it will cause problems due to
-        // https://github.com/vectordotdev/vector/issues/13527
-        return TypeDef::never();
-    };
-
-    array.known_mut().values_mut().for_each(|kind| {
-        let mut tdkind = typedef.kind().clone();
-        tdkind.insert(path, kind.clone());
-
-        *kind = tdkind.clone();
-    });
-
-    let unknown = array.unknown_kind();
-    if unknown.contains_any_defined() {
-        let mut tdkind = typedef.kind().clone();
-        tdkind.insert(path, unknown.without_undefined());
-        array.set_unknown(tdkind);
-    }
-
-    TypeDef::array(array).infallible()
 }
 
 #[cfg(test)]
