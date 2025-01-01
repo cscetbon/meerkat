@@ -60,37 +60,37 @@ mod tests {
 
     #[test]
     fn test_get_edges() {
-        let input = "@movie<-@acted_in<-@person->played->@<-has_role<-@movie".to_string();
-        let expected = vec![
-            "@movie<-@acted_in<-@person".to_string(),
-            "@person->played->@".to_string(),
-            "@<-has_role<-@movie".to_string(),
-        ];
-        assert_eq!(get_edges(input), Ok(expected));
-
-        let input = "@a->@b->@c->@d->@e".to_string();
-        let expected = vec!["@a->@b->@c".to_string(), "@c->@d->@e".to_string()];
-        assert_eq!(get_edges(input), Ok(expected));
-
-        let input = "@a<-@b<-@c<-@d<-@e".to_string();
-        let expected = vec!["@a<-@b<-@c".to_string(), "@c<-@d<-@e".to_string()];
-        assert_eq!(get_edges(input), Ok(expected));
-
-        let input = "@a->@b".to_string();
         assert_eq!(
-            get_edges(input),
+            get_edges("@movie<-@acted_in<-@person->played->@<-has_role<-@movie".to_string()),
+            Ok(vec![
+                "@movie<-@acted_in<-@person".to_string(),
+                "@person->played->@".to_string(),
+                "@<-has_role<-@movie".to_string(),
+            ])
+        );
+
+        assert_eq!(
+            get_edges("@a<-@b<-@c<-@d<-@e".to_string()),
+            Ok(vec!["@a->@b->@c".to_string(), "@c->@d->@e".to_string()])
+        );
+
+        assert_eq!(
+            get_edges("@a<-@b<-@c<-@d<-@e".to_string()),
+            Ok(vec!["@a<-@b<-@c".to_string(), "@c<-@d<-@e".to_string()])
+        );
+
+        assert_eq!(
+            get_edges("@a->@b".to_string()),
             Err("Invalid number of elements in the input string @a->@b".to_string())
         );
 
-        let input = "@a->@b->@c<-@d".to_string();
         assert_eq!(
-            get_edges(input),
+            get_edges("@a->@b->@c<-@d".to_string()),
             Err("Invalid number of elements in the input string @a->@b->@c<-@d".to_string())
         );
 
-        let input = "@a->@b<-@c<-@d->@e".to_string();
         assert_eq!(
-            get_edges(input),
+            get_edges("@a->@b<-@c<-@d->@e".to_string()),
             Err("Mixed direction of edges in the input string @a->@b<-@c<-@d->@e".to_string())
         );
     }
