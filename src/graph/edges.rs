@@ -21,7 +21,7 @@ impl RelateEdge {
     fn parse(edge: &str) -> Result<Self, String> {
         let parts: Vec<&str> = RE_PARTS_REGEX.find_iter(edge).map(|m| m.as_str()).collect();
         if parts.len() != 3 {
-            return Err(format!("Invalid edge format: {}", edge));
+            return Err(format!("Invalid edge format: {edge}"));
         }
 
         Ok(RelateEdge {
@@ -100,7 +100,7 @@ impl EdgeProcessor {
                 .parse::<OwnedValuePath>()
                 .unwrap(),
         )
-        .map_err(|_| format!("vertex {} can't be found", vertex))
+        .map_err(|_| format!("vertex {vertex} can't be found"))
     }
 
     fn get_action_content(
@@ -124,16 +124,13 @@ impl EdgeProcessor {
                     .map(|(k, v)| (k.to_string(), v))
                     .collect::<std::collections::HashMap<_, _>>();
                 if !action_content.contains_key("id") {
-                    return Err(format!("vertex @{} does not have an id", action));
+                    return Err(format!("vertex @{action} does not have an id"));
                 }
             } else {
-                return Err(format!("vertex @{} can't be found", action));
+                return Err(format!("vertex @{action} can't be found"));
             }
         } else {
-            action_content.insert(
-                "id".to_string(),
-                format!("[{}, {}]", left_id, right_id).into(),
-            );
+            action_content.insert("id".to_string(), format!("[{left_id}, {right_id}]").into());
         }
 
         Ok((action_content, action_name))
@@ -148,13 +145,13 @@ impl EdgeProcessor {
     ) -> String {
         if edge.contains("<-") {
             format!(
-                "RELATE {left_id}<-{}<-{right_id} CONTENT {:?}",
-                action_name, action_content
+                "RELATE {left_id}<-{action_name}<-{right_id} CONTENT {:?}",
+                action_content
             )
         } else {
             format!(
-                "RELATE {left_id}->{}->{right_id} CONTENT {:?}",
-                action_name, action_content
+                "RELATE {left_id}->{action_name}->{right_id} CONTENT {:?}",
+                action_content
             )
         }
     }

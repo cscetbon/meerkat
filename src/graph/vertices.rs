@@ -28,7 +28,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             let sql_entry = ctx
                 .target_mut()
                 .target_get_mut(&OwnedTargetPath::event(
-                    format!(".sql").parse::<OwnedValuePath>().unwrap(),
+                    format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
                 ))?
                 .unwrap_or(&mut empty_array);
             if let Value::Array(ref mut arr) = sql_entry {
