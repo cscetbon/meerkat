@@ -179,6 +179,20 @@ impl EdgeProcessor {
             results.push(relate);
         }
 
+        let mut empty_array = Value::Array(vec![]);
+        let sql_entry = ctx
+            .target_mut()
+            .target_get_mut(&OwnedTargetPath::event(
+                format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
+            ))?
+            .unwrap_or(&mut empty_array);
+        if let Value::Array(ref mut arr) = sql_entry {
+            for relate in results {
+                arr.push(Value::from(relate));
+            }
+            return Ok(Value::Array(arr.clone()));
+        }
+
         Ok(Value::Null)
     }
 }
