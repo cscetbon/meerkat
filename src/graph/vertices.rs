@@ -7,8 +7,8 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
     let lookup_buf = path.path();
 
     if let expression::Target::External(prefix) = path.target() {
-        let root = ctx
-            .target()
+        let target = ctx.target_mut();
+        let root = target
             .target_get(&OwnedTargetPath::root(*prefix))
             .expect("must never fail")
             .expect("always a value");
@@ -17,32 +17,27 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             expected: Kind::object(Collection::any()),
         })?;
         let vertex = vertex.clone();
-        if let Value::Object(mut map) = vertex {
-            let id = map
-                .remove("id")
-                .ok_or_else(|| "vertex does not have an id")?;
+        if let Value::Object(map) = vertex {
+            let id = map.get("id").ok_or_else(|| "vertex does not have an id")?;
+            // Does it have to be a string though ? record_id returns a string IIRC
             let id = id.as_str().ok_or_else(|| "vertex id must be a string")?;
             let sql = format!("CREATE {} CONTENT {:?}", id, map);
 
             let mut empty_array = Value::Array(vec![]);
-            let sql_entry = ctx
-                .target_mut()
+            let sql_entry = target
                 .target_get_mut(&OwnedTargetPath::event(
                     format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
                 ))?
                 .unwrap_or(&mut empty_array);
             if let Value::Array(ref mut arr) = sql_entry {
                 arr.push(Value::from(sql));
-                Ok(Value::Array(arr.clone()))
-            } else {
-                return Err("sql entry must be an array".into());
+                return Ok(Value::Array(arr.clone()));
             }
-        } else {
-            Err("vertex must be an object".into())
+            return Err("sql entry must be an array".into());
         }
-    } else {
-        Err("only an existing path is expected".into())
+        return Err("vertex must be an object".into());
     }
+    Err("only an existing path is expected".into())
 }
 
 #[derive(Clone, Copy, Debug)]
