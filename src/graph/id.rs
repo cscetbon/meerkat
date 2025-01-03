@@ -1,37 +1,23 @@
 use vrl::{compiler::expression::Expr, prelude::*};
 
-fn record_id(label: String, ids: Vec<expression::Query>, ctx: &mut Context) -> Resolved {
-    let mut record_ids_values = vec![];
+fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> Resolved {
+    let record_ids_values: Result<Vec<_>, _> = ids
+        .iter()
+        .map(|id| {
+            id.external_path()
+                .ok_or_else(|| "path does not exist")
+                .and_then(|target_path| {
+                    ctx.target()
+                        .target_get(&target_path)
+                        .expect(format!("vertex not found at path {}", &target_path.path).as_str())
+                        .map(|vertex| vertex.to_string())
+                        .ok_or_else(|| "vertex not found at path")
+                })
+        })
+        .collect();
 
-    for id in ids.iter() {
-        if let Some(target_path) = id.external_path() {
-            if let Some(vertex2) = ctx.target().target_get(&target_path).ok().flatten() {
-                record_ids_values.push(vertex2.to_string());
-            } else {
-                return Err("only existing paths are expected".into());
-            }
-        } else {
-            return Err("only existing paths are expected".into());
-        }
-
-        // let lookup_buf = id.path();
-        // if let expression::Target::External(prefix) = id.target() {
-        //     let root = ctx
-        //         .target()
-        //         .target_get(&OwnedTargetPath::root(*prefix))
-        //         .expect("must never fail")
-        //         .expect("always a value");
-        //     let vertex = root.get(lookup_buf).ok_or_else(|| ValueError::Expected {
-        //         got: Kind::null(),
-        //         expected: Kind::bytes(),
-        //     })?;
-        //     record_ids_values.push(vertex.to_string());
-        // } else {
-        //     return Err("only an existing path is expected".into());
-        // }
-    }
     Ok(Value::Bytes(
-        format!("{label}:{:?}", record_ids_values).into(),
+        format!("{label}:{:?}", record_ids_values?).into(),
     ))
 }
 
@@ -120,8 +106,7 @@ struct RecordIdFn {
 impl FunctionExpression for RecordIdFn {
     fn resolve(&self, ctx: &mut Context) -> Resolved {
         let label = self.label.resolve(ctx)?.try_bytes_utf8_lossy()?.to_string();
-        let ids = self.ids.resolve(ctx)?;
-        record_id(label, ids, ctx)
+        record_id(label, &self.ids, ctx)
     }
 
     fn type_def(&self, _: &state::TypeState) -> TypeDef {
