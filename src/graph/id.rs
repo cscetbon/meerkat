@@ -95,10 +95,14 @@ impl Function for RecordId {
             .into_iter()
             .map(|expr| match expr {
                 Expr::Query(query) => Ok(query),
-                _ => return Err(format!("expected query but got expr {expr}")),
+                expr => Err(function::Error::UnexpectedExpression {
+                    keyword: "ids",
+                    expected: "query",
+                    expr,
+                }),
             })
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(RecordIdFn { label, ids }.as_expr())
     }
 }
