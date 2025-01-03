@@ -47,32 +47,42 @@ impl Function for RecordId {
     fn examples(&self) -> &'static [Example] {
         &[
             Example {
-                title: "create vertex @movie",
+                title: "create a record_id with an id",
                 source: indoc! {r#"
-                    .movie = {"id": "movie:1", "budget": 65000000, "revenue": 262797249, "year": 1995}
-                    record_id(.movie)
+                    .p1 = 123
+                    .node.id = record_id("node", [.p1])
+                "#},
+                result: Ok(r#"{"p1": 123, "node": {"id": "node:123"}}"#),
+            },
+            Example {
+                title: "create a record_id with multiple ids of same type",
+                source: indoc! {r#"
+                    .p1 = "l1"
+                    .p2 = "l2
+                    .node.id = record_id("node", [.p1, .p2])
                 "#},
                 result: Ok(
-                    r#"{"movie": {"id": "movie:1", "budget": 65000000, "revenue": 262797249, "year": 1995}, "_sql": [
-                        "CREATE movie:1 CONTENT {"budget": 65000000, "revenue": 262797249, "year": 1995}"
-                    ]}"#,
+                    r#"{"p1": "l1", "p2": 10, "p3": 3.4, "node": {"id": "node:["l1", 10, 3.4]"}}"#,
                 ),
             },
             Example {
-                title: "fail to create vertex @movie without an id",
+                title: "create a record_id with multiple ids of # types",
                 source: indoc! {r#"
-                    .movie = {"year": 1995}
-                    record_id(.movie)
+                    .p1 = "l1"
+                    .p2 = 10
+                    .node.id = record_id("node", [.p1, .p2])
                 "#},
-                result: Err("vertex @movie does not have an id"),
+                result: Ok(
+                    r#"{"p1": "l1", "p2": 10, "p3": 3.4, "node": {"id": "node:["l1", 10, 3.4]"}}"#,
+                ),
             },
             Example {
-                title: "fail to create vertex @movie if it's missing",
+                title: "fail to create a record id with a non existing id",
                 source: indoc! {r#"
-                    . = {}
-                    record_id(.movie)
+                    .p1 = 10
+                    .node.id = record_id("node", [.p1, .p2])
                 "#},
-                result: Err("vertex @movie can't be found"),
+                result: Err("only existing paths are expected"),
             },
         ]
     }
