@@ -7,24 +7,24 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
     let lookup_buf = path.path();
 
     if let expression::Target::External(prefix) = path.target() {
-        let target = ctx.target_mut();
-        let root = target
+        let vertex = ctx
+            .target()
             .target_get(&OwnedTargetPath::root(*prefix))
             .expect("must never fail")
-            .expect("always a value");
-        let vertex = root.get(lookup_buf).ok_or_else(|| ValueError::Expected {
-            got: Kind::null(),
-            expected: Kind::object(Collection::any()),
-        })?;
-        let vertex = vertex.clone();
+            .expect("always a value")
+            .get(lookup_buf)
+            .ok_or_else(|| ValueError::Expected {
+                got: Kind::null(),
+                expected: Kind::object(Collection::any()),
+            })?;
         if let Value::Object(map) = vertex {
             let id = map.get("id").ok_or_else(|| "vertex does not have an id")?;
-            // Does it have to be a string though ? record_id returns a string IIRC
             let id = id.as_str().ok_or_else(|| "vertex id must be a string")?;
             let sql = format!("CREATE {} CONTENT {:?}", id, map);
 
             let mut empty_array = Value::Array(vec![]);
-            let sql_entry = target
+            let sql_entry = ctx
+                .target_mut()
                 .target_get_mut(&OwnedTargetPath::event(
                     format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
                 ))?
