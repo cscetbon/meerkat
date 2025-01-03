@@ -13,9 +13,12 @@ fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> 
             .ok_or_else(|| "no value found for vertex at path".to_string())?;
         record_ids_values.push(value);
     }
-    Ok(Value::Bytes(
-        format!("{label}:{:?}", record_ids_values).into(),
-    ))
+    let record_ids_values = if record_ids_values.len() == 1 {
+        format!("{:?}", record_ids_values[0])
+    } else {
+        format!("{:?}", record_ids_values)
+    };
+    Ok(Value::Bytes(format!("{label}:{record_ids_values}").into()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,24 +57,20 @@ impl Function for RecordId {
             Example {
                 title: "create a record_id with multiple ids of same type",
                 source: indoc! {r#"
-                    .p1 = "l1"
-                    .p2 = "l2
+                    .p1 = 1
+                    .p2 = 2
                     .node.id = record_id("node", [.p1, .p2])
                 "#},
-                result: Ok(
-                    r#"{"p1": "l1", "p2": 10, "p3": 3.4, "node": {"id": "node:["l1", 10, 3.4]"}}"#,
-                ),
+                result: Ok(r#"{"p1": 1, "p2": 2, "node": {"id": "node:[1, 2]"}}"#),
             },
             Example {
                 title: "create a record_id with multiple ids of # types",
                 source: indoc! {r#"
-                    .p1 = "l1"
+                    .p1 = "a"
                     .p2 = 10
                     .node.id = record_id("node", [.p1, .p2])
                 "#},
-                result: Ok(
-                    r#"{"p1": "l1", "p2": 10, "p3": 3.4, "node": {"id": "node:["l1", 10, 3.4]"}}"#,
-                ),
+                result: Ok(r#"{"p1": "a", "p2": 10, "node": {"id": "node:["a", 10]"}}"#),
             },
             Example {
                 title: "fail to create a record id with a non existing id",
