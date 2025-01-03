@@ -1,23 +1,20 @@
 use vrl::{compiler::expression::Expr, prelude::*};
 
 fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> Resolved {
-    let record_ids_values: Result<Vec<_>, _> = ids
-        .iter()
-        .map(|id| {
-            id.external_path()
-                .ok_or_else(|| "path does not exist")
-                .and_then(|target_path| {
-                    ctx.target()
-                        .target_get(&target_path)
-                        .expect(format!("vertex not found at path {}", &target_path.path).as_str())
-                        .map(|vertex| vertex.to_string())
-                        .ok_or_else(|| "vertex not found at path")
-                })
-        })
-        .collect();
-
+    let mut record_ids_values = vec![];
+    for id in ids {
+        let target_path = id
+            .external_path()
+            .ok_or_else(|| "path does not exist".to_string())?;
+        let value = ctx
+            .target()
+            .target_get(&target_path)
+            .map_err(|err| format!("internal VRL library error: {err}"))?
+            .ok_or_else(|| "no value found for vertex at path".to_string())?;
+        record_ids_values.push(value);
+    }
     Ok(Value::Bytes(
-        format!("{label}:{:?}", record_ids_values?).into(),
+        format!("{label}:{:?}", record_ids_values).into(),
     ))
 }
 
