@@ -173,7 +173,7 @@ impl EdgeProcessor {
         let sql_queries = ctx
             .target_mut()
             .target_get_mut(&OwnedTargetPath::event(
-                format!("._meerkat_").parse::<OwnedValuePath>().unwrap(),
+                "._meerkat_".parse::<OwnedValuePath>().unwrap(),
             ))?
             .unwrap_or(&mut empty_array);
         if let Value::Array(ref mut arr) = sql_queries {
