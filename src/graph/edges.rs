@@ -72,31 +72,18 @@ impl EdgeProcessor {
     }
 
     fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {
-        let mut trimmed = root.clone();
-        let values = trimmed
-            .remove(path, true)
-            .ok_or(ValueError::Expected {
-                got: Kind::null(),
-                expected: Kind::array(Collection::any()),
-            })?
-            .try_array()?;
+        let value = root.get(path).ok_or(ValueError::Expected {
+            got: Kind::null(),
+            expected: Kind::bytes(),
+        })?;
 
-        let events = values
-            .into_iter()
-            .map(|value| {
-                let mut event = trimmed.clone();
-                event.insert(path, value);
-                event
-            })
-            .collect::<Vec<_>>();
-
-        Ok(Value::Array(events))
+        Ok(value.to_owned())
     }
 
     fn get_vertex_id(root: &Value, vertex: &str) -> Result<Value, String> {
         Self::extract_id(
             root,
-            &format!("{}.id", &vertex[1..])
+            &format!("{}.id", &vertex[1..]) // remove the leading @
                 .parse::<OwnedValuePath>()
                 .unwrap(),
         )
@@ -114,6 +101,9 @@ impl EdgeProcessor {
 
         if action_name.starts_with('@') {
             action_name = action[1..].to_string();
+            if action_name.is_empty() {
+                return Err("action cannot be equal to '@'".to_string());
+            }
             let action_value =
                 Self::extract_id(root, &action_name.parse::<OwnedValuePath>().unwrap())
                     .unwrap_or(Value::Null);
@@ -174,19 +164,19 @@ impl EdgeProcessor {
             let (action_content, action_name) =
                 Self::get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
 
-            let relate =
+            let sql =
                 Self::format_relate(&edge, &left_id, &right_id, &action_content, &action_name);
-            results.push(relate);
+            results.push(sql);
         }
 
         let mut empty_array = Value::Array(vec![]);
-        let sql_entry = ctx
+        let sql_queries = ctx
             .target_mut()
             .target_get_mut(&OwnedTargetPath::event(
-                format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
+                format!("._meerkat_").parse::<OwnedValuePath>().unwrap(),
             ))?
             .unwrap_or(&mut empty_array);
-        if let Value::Array(ref mut arr) = sql_entry {
+        if let Value::Array(ref mut arr) = sql_queries {
             for relate in results {
                 arr.push(Value::from(relate));
             }

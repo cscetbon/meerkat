@@ -23,13 +23,13 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             let sql = format!("CREATE {} CONTENT {:?}", id, map);
 
             let mut empty_array = Value::Array(vec![]);
-            let sql_entry = ctx
+            let sql_queries = ctx
                 .target_mut()
                 .target_get_mut(&OwnedTargetPath::event(
-                    format!(".meerkat").parse::<OwnedValuePath>().unwrap(),
+                    format!("._meerkat_").parse::<OwnedValuePath>().unwrap(),
                 ))?
                 .unwrap_or(&mut empty_array);
-            if let Value::Array(ref mut arr) = sql_entry {
+            if let Value::Array(ref mut arr) = sql_queries {
                 arr.push(Value::from(sql));
                 return Ok(Value::Array(arr.clone()));
             }
