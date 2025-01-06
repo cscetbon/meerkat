@@ -1,18 +1,61 @@
 use crate::prelude::*;
-use std::collections::HashMap;
 use dirs;
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::{broadcast, Notify};
 
 mod cli;
-mod sources;
-mod load;
+// mod graph;
+mod ingest;
 mod prelude;
+mod sources;
 mod utils;
+use regex::Regex;
+
+async fn scrape_source_data(path: String, tx: broadcast::Sender<String>, notify: Arc<Notify>) {
+    // Wait until all subscribers are ready (i.e., Notify is triggered)
+    notify.notified().await;
+    loop {
+        println!("Current path: {}", path);
+        let message = "something".to_string();
+        let _ = tx.send(message); // We don't care about errors here for now
+    }
+}
+
+fn process_message(message: String) {
+    println!("Received message: {}", message);
+}
+
+async fn load_data(
+    mut rx: broadcast::Receiver<String>,
+    notify: Arc<Notify>,
+    counter: Arc<AtomicUsize>,
+) {
+    // Decrement the counter when a subscriber finishes
+    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // If the counter reaches 0, notify the ingestion task
+        notify.notify_one();
+    }
+    loop {
+        match rx.recv().await {
+            Ok(message) => {
+                process_message(message);
+            }
+            Err(_) => break, // Exit the loop if the channel is closed
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
     if cli.config.is_empty() {
-        eprintln!("Error: config parameter is unset and no default config file found (meerkat.y[a]ml)");
+        eprintln!(
+            "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
+        );
         std::process::exit(1);
     }
     let config_content = std::fs::read_to_string(&cli.config).expect("could not read file");
@@ -30,7 +73,8 @@ async fn main() {
         })
         .collect::<Vec<&str>>()
         .join("\n");
-    let config: Config = serde_yaml::from_str(&config_content_no_comments).expect("Unable to parse config file");
+    let mut config: Config =
+        serde_yaml::from_str(&config_content_no_comments).expect("Unable to parse config file");
 
     let mut variables = HashMap::new();
     for var in &cli.variable {
@@ -44,19 +88,77 @@ async fn main() {
 
     // println!("{:#?}", config);
     println!("\nVariables: \n{:?}", variables);
+    println!("\nConfig: \n{:?}", config);
 
-    for source in &config.sources {
+    let re_vertex: Regex = Regex::new(r"^\s*\+\s*([^<->]+)$").unwrap();
+    let re_edges: Regex = Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap();
+
+    let mut source_map: HashMap<
+        String,
+        (broadcast::Sender<String>, Arc<Notify>, Arc<AtomicUsize>),
+    > = HashMap::new();
+
+    for source in config.sources.iter_mut() {
         let mut path = source.path.clone();
-        println!("\nPath: {}", path);
         if let Some(value) = variables.get(&path) {
             path = value.clone();
         }
         if path.starts_with("~") {
             if let Some(home_dir) = dirs::home_dir() {
-            path = path.replacen("~", home_dir.to_str().unwrap(), 1);
+                path = path.replacen("~", home_dir.to_str().unwrap(), 1);
             }
         }
-        println!("\nPath replaced with: {}", path);
+        println!("\nPath {} replaced with {}", source.path, path);
+        let load_content = format!("msg = parse_json!(\"message\")\n{}", source.format.load);
+        source.format.load = load_content
+            .lines()
+            .map(|line| {
+                let line = re_vertex
+                    .replace_all(line, "create_vertex(\"$1\")")
+                    .to_string();
+                re_edges
+                    .replace_all(&line, "create_edges(\"$1\")")
+                    .to_string()
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+
+        let (tx, _) = broadcast::channel(100);
+        if let Some((_, _, counter)) = source_map.get_mut(&source.path) {
+            counter.fetch_add(1, Ordering::SeqCst);
+        } else {
+            let notify = Arc::new(Notify::new());
+            source_map.insert(
+                source.path.clone(),
+                (tx.clone(), notify.clone(), Arc::new(AtomicUsize::new(1))),
+            );
+        }
+    }
+
+    for (source_path, (tx, notify, _)) in source_map.iter() {
+        let source_path = source_path.clone();
+        let tx = tx.clone();
+        let notify = notify.clone();
+        // Spawn the ingestion task for each source
+        tokio::spawn(async move {
+            scrape_source_data(source_path, tx, notify).await;
+        });
+    }
+
+    for (_, (tx, notify, counter)) in source_map.iter() {
+        for _ in 0..counter.load(Ordering::SeqCst) {
+            let rx = tx.subscribe();
+            let notify = notify.clone();
+            let counter = counter.clone();
+
+            // Spawn a subscriber task for each source
+            tokio::spawn(async move {
+                load_data(rx, notify, counter).await;
+            });
+        }
+    }
+
+    for source in config.sources.iter() {
         // let csv = sources::dataframe_from_csv(&path).await.unwrap();
         // println!("\nCSV: \n{:?}", csv);
         println!("\nFilter: \n{:?}", source.format.filter);
@@ -66,5 +168,4 @@ async fn main() {
     for pattern in &config.patterns {
         println!("\nPattern: \n{}", pattern.r#match);
     }
-
 }
