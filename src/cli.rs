@@ -13,13 +13,11 @@ pub struct Cli {
 }
 
 fn default_config_path() -> String {
-    if Path::new("meerkat.yaml").exists() {
-        "meerkat.yaml".to_string()
-    } else if Path::new("meerkat.yml").exists() {
-        "meerkat.yml".to_string()
-    } else {
-        "".to_string()
-    }
+    ["meerkat.yaml", "meerkat.yml"]
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or(&"")
+        .to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
