@@ -135,7 +135,7 @@ sources:
         + @user->@->@movie
 
 patterns:
-  # Below we create an edge `acted_and_directed` when a person acted and directed the same movie
+  # Below we create an edge `acted_and_directed` when a person acted in and directed the same movie
   - match: |-
       /
         m:movie<-acted_in<-p:person->directed->m:movie
