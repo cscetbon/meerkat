@@ -89,6 +89,7 @@ async fn main() {
 
     let re_vertex: Regex = Regex::new(r"^\s*\+\s*([^<->]+)$").unwrap();
     let re_edges: Regex = Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap();
+    let re_filter_attribute = Regex::new(r"\.(\w+)").unwrap();
 
     let mut source_map: HashMap<
         String,
@@ -106,7 +107,15 @@ async fn main() {
             }
         }
         println!("\nPath {} replaced with {}", source.path, path);
-        let load_content = format!("msg = parse_json!(\"message\")\n{}", source.format.load);
+        let mut load_content = "msg = parse_json!(\"message\")".to_string();
+        if let Some(filter_condition) = &source.format.filter {
+            let filter_code = format!(
+                "if !({}) {{ abort }}",
+                re_filter_attribute.replace_all(filter_condition, "msg.$1")
+            );
+            load_content.push_str(&format!("\n{filter_code}"));
+        }
+        load_content.push_str(&format!("\n{}", source.format.load));
         source.format.load = load_content
             .lines()
             .map(|line| {
