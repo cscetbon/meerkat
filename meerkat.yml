@@ -49,7 +49,7 @@ sources:
   - type: file
     path: $movie_file
     format: # type would default to csv if $movie_file ends up with csv
-      filter: .Entity = "Movie"
+      filter: .Entity == "Movie"
       load: |
         # Automatically done depending on the chosen source but can be overwritten
         # msg = parse_json!("message")
@@ -75,7 +75,7 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity = "Person"
+      filter: .Entity == "Person"
       load: |-
         .id = record_id("person", [msg.tmdbId])
         .born = msg.born
@@ -116,7 +116,7 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity = "Join" && .Work = "Directing"
+      filter: .Entity == "Join" && .Work == "Directing"
       load: |-
         .id = record_id("person", [msg.tmdbId])
         movie.id = record_id("movie", [msg.movieId])
