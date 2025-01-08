@@ -1,5 +1,6 @@
 use crate::prelude::*;
 use dirs;
+use log::debug;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -51,6 +52,8 @@ async fn load_data(
 
 #[tokio::main]
 async fn main() {
+    env_logger::init();
+
     let cli = Cli::parse();
     if cli.config.is_empty() {
         eprintln!(
@@ -84,8 +87,8 @@ async fn main() {
         }
     }
 
-    println!("\nVariables: \n{:?}", variables);
-    println!("\nConfig: \n{:?}", config);
+    debug!("\nVariables: \n{:?}", variables);
+    debug!("\nConfig: \n{:?}", config);
 
     let re_vertex: Regex = Regex::new(r"^\s*\+\s*([^<->]+)$").unwrap();
     let re_edges: Regex = Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap();
@@ -106,7 +109,7 @@ async fn main() {
                 path = path.replacen("~", home_dir.to_str().unwrap(), 1);
             }
         }
-        println!("\nPath {} replaced with {}", source.path, path);
+        debug!("\nPath {} replaced with {}", source.path, path);
         let mut load_content = "msg = parse_json!(\"message\")".to_string();
         if let Some(filter_condition) = &source.format.filter {
             let filter_code = format!(
@@ -167,7 +170,7 @@ async fn main() {
     for source in config.sources.iter() {
         // let csv = sources::dataframe_from_csv(&path).await.unwrap();
         // println!("\nCSV: \n{:?}", csv);
-        println!("\nFilter: \n{:?}", source.format.filter);
+        debug!("\nFilter: \n{:?}", source.format.filter);
         // Add parsing of current message
         // replace creation of vertex with a call to create_vertex
         // create_vertex is responsible for removing any vertex subnode from current node)`
@@ -185,10 +188,10 @@ async fn main() {
         // RELATE .person.id->played->.id;
         // RELATE .id<-has_role<-person.id;
 
-        println!("\nLoad: \n{}", source.format.load);
+        debug!("\nLoad: \n{}", source.format.load);
     }
 
     for pattern in &config.patterns {
-        println!("\nPattern: \n{}", pattern.r#match);
+        debug!("\nPattern: \n{}", pattern.r#match);
     }
 }
