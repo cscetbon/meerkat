@@ -55,7 +55,7 @@ sources:
         # msg = parse_json!("message")
         . = msg
         del(.name); del(.born); del(.bornIn); del(.died); del(.Work); del(.role)
-        .id = record_id("movie", [.movieId])
+        .id = record_id!("movie", [.movieId])
         .budget = to_int!(.budget)
         .countries = split(.countries, "|") ?? []
         .imdbRating = to_float!(.imdbRating)
@@ -67,7 +67,7 @@ sources:
         + @
 
         for_each(array!(.genres)) -> |_, value| {
-            .genre.id = record_id("genre", [value])
+            .genre.id = record_id!("genre", [value])
             + @genre
             + @->in_genre->@genre
         }
@@ -77,7 +77,7 @@ sources:
     format:
       filter: .Entity == "Person"
       load: |-
-        .id = record_id("person", [msg.tmdbId])
+        .id = record_id!("person", [msg.tmdbId])
         .born = msg.born
         .bornIn = msg.bornIn
         .died = msg.died
@@ -104,12 +104,12 @@ sources:
   # We could also write it that way but it adds more edges than we need
   # We keep the complicated one for our development
       load: |-
-        .id = record_id("role", [msg.tmdbId, msg.movieId, msg.role])
+        .id = record_id!("role", [msg.tmdbId, msg.movieId, msg.role])
         .tmdbId = msg.tmdbId
         .role = msg.role
         .person.id = record_id("person", [.tmdbId])
         .person.name = msg.tmdbName
-        .movie.id = record_id("movie", [msg.movieId])
+        .movie.id = record_id!("movie", [msg.movieId])
         + @
         + @movie<-acted_in<-@person->played->@<-has_role<-@movie
 
@@ -118,19 +118,19 @@ sources:
     format:
       filter: .Entity == "Join" && .Work == "Directing"
       load: |-
-        .id = record_id("person", [msg.tmdbId])
-        movie.id = record_id("movie", [msg.movieId])
+        .id = record_id!("person", [msg.tmdbId])
+        movie.id = record_id!("movie", [msg.movieId])
         + @->directed->@movie
 
   - type: file
     path: $rating_file
     format:
       load: |-
-        .id = record_id("has_rated", [msg.movieId, msg.userId])
+        .id = record_id!("has_rated", [msg.movieId, msg.userId])
         .rating = msg.rating
         .timestamp = to_int!(msg.timestamp)
-        .movie.id = record_id("movie", [msg.movieId])
-        .user = { "id": record_id("user", [msg.userId]), "name": msg.name }
+        .movie.id = record_id!("movie", [msg.movieId])
+        .user = { "id": record_id!("user", [msg.userId]), "name": msg.name }
         + @user
         + @user->@->@movie
 
