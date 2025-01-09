@@ -1,0 +1,95 @@
+use log::{debug, warn};
+use std::collections::BTreeMap;
+use vrl::compiler::runtime::Runtime;
+use vrl::compiler::{compile, Function, Program, TargetValue, TimeZone};
+use vrl::value::{Secrets, Value};
+mod utils;
+
+use crate::graph;
+use graph::{edges::CreateEdges, id::RecordId, vertices::CreateVertex};
+use utils::{re_edges, re_filter_attribute, re_vertex};
+
+use std::fmt;
+
+pub struct CompiledProgram {
+    program: Program,
+    runtime: Runtime,
+    source_code: String,
+    timezone: TimeZone,
+}
+
+impl fmt::Display for CompiledProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.source_code)
+    }
+}
+
+impl fmt::Debug for CompiledProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledProgram")
+            .field("source_code", &self.source_code)
+            .finish()
+    }
+}
+
+impl CompiledProgram {
+    pub fn new(source_code: &str, filter_condition: Option<&str>) -> Result<Self, String> {
+        let mut functions = vrl::stdlib::all();
+        functions.extend(vec![
+            Box::new(CreateEdges) as Box<dyn Function>,
+            Box::new(RecordId),
+            Box::new(CreateVertex),
+        ]);
+        debug!("source code : \n{}", source_code);
+
+        let mut load_content = "msg = parse_json!(\"message\")".to_string();
+        if let Some(filter_condition) = filter_condition {
+            let filter_code = format!(
+                "if !({}) {{ abort }}",
+                re_filter_attribute.replace_all(filter_condition, "msg.$1")
+            );
+            load_content.push_str(&format!("\n{filter_code}"));
+        }
+        load_content.push_str(&format!("\n{}", source_code));
+        let source_code = load_content
+            .lines()
+            .map(|line| {
+                let line = re_vertex
+                    .replace_all(line, "create_vertex(\"$1\")")
+                    .to_string();
+                re_edges
+                    .replace_all(&line, "create_edges(\"$1\")")
+                    .to_string()
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+
+        let program = compile(&source_code, &functions)
+            .map_err(|diagnostics| format!("Error compiling program: {:?}", diagnostics))?;
+
+        if !program.warnings.is_empty() {
+            warn!("{:?}", program.warnings);
+        }
+
+        Ok(Self {
+            program: program.program,
+            source_code: source_code.to_string(),
+            runtime: Runtime::default(),
+            timezone: TimeZone::default(),
+        })
+    }
+
+    pub fn resolve(&mut self, event: serde_json::Value) -> Result<Value, String> {
+        let mut target_value = TargetValue {
+            value: Value::from(event),
+            metadata: Value::Object(BTreeMap::new()),
+            secrets: Secrets::new(),
+        };
+
+        self.runtime
+            .resolve(&mut target_value, &self.program, &self.timezone)
+            .map_err(|e| format!("Error resolving event: {:?}", e))?;
+
+        Ok(target_value.value)
+    }
+}

@@ -1,6 +1,6 @@
 use crate::prelude::*;
 use dirs;
-use log::debug;
+use log::{debug, error};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -9,43 +9,53 @@ use std::sync::{
 use tokio::sync::{broadcast, Notify};
 
 mod cli;
-// mod graph;
+mod graph;
 mod ingest;
+use ingest::CompiledProgram;
 mod prelude;
 mod sources;
 mod utils;
-use regex::Regex;
 
 async fn scrape_source_data(path: String, tx: broadcast::Sender<String>, notify: Arc<Notify>) {
     // Wait until all subscribers are ready (i.e., Notify is triggered)
     notify.notified().await;
     loop {
-        println!("Current path: {}", path);
+        // println!("Current path: {}", path);
         let message = "something".to_string();
-        let _ = tx.send(message); // We don't care about errors here for now
+        if tx.send(message).is_err() {
+            error!("Failed to send message from {}", path);
+        }
     }
-}
-
-fn process_message(message: String) {
-    println!("Received message: {}", message);
 }
 
 async fn load_data(
     mut rx: broadcast::Receiver<String>,
     notify: Arc<Notify>,
     counter: Arc<AtomicUsize>,
+    source_code: &str,
+    filter_condition: Option<&str>,
 ) {
     // Decrement the counter when a subscriber finishes
     if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
         // If the counter reaches 0, notify the ingestion task
         notify.notify_one();
     }
-    loop {
-        match rx.recv().await {
-            Ok(message) => {
-                process_message(message);
-            }
-            Err(_) => break, // Exit the loop if the channel is closed
+
+    let mut compiled_program = match CompiledProgram::new(source_code, filter_condition) {
+        Ok(program) => program,
+        Err(e) => {
+            error!(
+                "Failed to compile source code:\n{}\n\nError details:\n{:?}\n\nExiting...",
+                source_code, e
+            );
+            std::process::exit(1);
+        }
+    };
+    debug!("\nCompiled program: \n{:?}", compiled_program);
+
+    while let Ok(message) = rx.recv().await {
+        if let Err(e) = compiled_program.resolve(serde_json::Value::String(message)) {
+            debug!("Error resolving message: {:?}", e);
         }
     }
 }
@@ -56,7 +66,7 @@ async fn main() {
 
     let cli = Cli::parse();
     if cli.config.is_empty() {
-        eprintln!(
+        error!(
             "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
         );
         std::process::exit(1);
@@ -76,27 +86,29 @@ async fn main() {
         })
         .collect::<Vec<&str>>()
         .join("\n");
+
     let mut config: Config =
         serde_yaml::from_str(&config_content_no_comments).expect("Unable to parse config file");
 
-    let mut variables = HashMap::new();
-    for var in &cli.variable {
-        let parts: Vec<&str> = var.split('=').collect();
-        if parts.len() == 2 {
-            variables.insert(format!("${}", parts[0]), parts[1].to_string());
+    let variables = cli.variable.iter().fold(HashMap::new(), |mut acc, var| {
+        if let Some((key, value)) = var.split_once('=') {
+            acc.insert(format!("${}", key), value.to_string());
         }
-    }
+        acc
+    });
 
     debug!("\nVariables: \n{:?}", variables);
     debug!("\nConfig: \n{:?}", config);
 
-    let re_vertex: Regex = Regex::new(r"^\s*\+\s*([^<->]+)$").unwrap();
-    let re_edges: Regex = Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap();
-    let re_filter_attribute = Regex::new(r"\.(\w+)").unwrap();
-
     let mut source_map: HashMap<
         String,
-        (broadcast::Sender<String>, Arc<Notify>, Arc<AtomicUsize>),
+        (
+            broadcast::Sender<String>,
+            Arc<Notify>,
+            Arc<AtomicUsize>,
+            String,
+            Option<String>,
+        ),
     > = HashMap::new();
 
     for source in config.sources.iter_mut() {
@@ -110,41 +122,29 @@ async fn main() {
             }
         }
         debug!("\nPath {} replaced with {}", source.path, path);
-        let mut load_content = "msg = parse_json!(\"message\")".to_string();
-        if let Some(filter_condition) = &source.format.filter {
-            let filter_code = format!(
-                "if !({}) {{ abort }}",
-                re_filter_attribute.replace_all(filter_condition, "msg.$1")
-            );
-            load_content.push_str(&format!("\n{filter_code}"));
-        }
-        load_content.push_str(&format!("\n{}", source.format.load));
-        source.format.load = load_content
-            .lines()
-            .map(|line| {
-                let line = re_vertex
-                    .replace_all(line, "create_vertex(\"$1\")")
-                    .to_string();
-                re_edges
-                    .replace_all(&line, "create_edges(\"$1\")")
-                    .to_string()
-            })
-            .collect::<Vec<String>>()
-            .join("\n");
+
+        let filter_condition = source.format.filter.clone();
+        let load_content = source.format.load.clone();
 
         let (tx, _) = broadcast::channel(100);
-        if let Some((_, _, counter)) = source_map.get_mut(&source.path) {
+        if let Some((_, _, counter, _, _)) = source_map.get_mut(&source.path) {
             counter.fetch_add(1, Ordering::SeqCst);
         } else {
             let notify = Arc::new(Notify::new());
             source_map.insert(
                 source.path.clone(),
-                (tx.clone(), notify.clone(), Arc::new(AtomicUsize::new(1))),
+                (
+                    tx.clone(),
+                    notify.clone(),
+                    Arc::new(AtomicUsize::new(1)),
+                    load_content,
+                    filter_condition,
+                ),
             );
         }
     }
 
-    for (source_path, (tx, notify, _)) in source_map.iter() {
+    for (source_path, (tx, notify, _, _, _)) in source_map.iter() {
         let source_path = source_path.clone();
         let tx = tx.clone();
         let notify = notify.clone();
@@ -154,15 +154,24 @@ async fn main() {
         });
     }
 
-    for (_, (tx, notify, counter)) in source_map.iter() {
+    for (_, (tx, notify, counter, source_code, filter_condition)) in source_map.iter() {
         for _ in 0..counter.load(Ordering::SeqCst) {
             let rx = tx.subscribe();
             let notify = notify.clone();
             let counter = counter.clone();
+            let source_code = source_code.clone();
+            let filter_condition = filter_condition.clone();
 
             // Spawn a subscriber task for each source
             tokio::spawn(async move {
-                load_data(rx, notify, counter).await;
+                load_data(
+                    rx,
+                    notify,
+                    counter,
+                    &source_code,
+                    filter_condition.as_deref(),
+                )
+                .await;
             });
         }
     }
