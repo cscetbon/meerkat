@@ -55,10 +55,10 @@ impl CompiledProgram {
             .lines()
             .map(|line| {
                 let line = re_vertex
-                    .replace_all(line, "create_vertex(\"$1\")")
+                    .replace_all(line, "create_vertex!(.$1)")
                     .to_string();
                 re_edges
-                    .replace_all(&line, "create_edges(\"$1\")")
+                    .replace_all(&line, "create_edges!(\"$1\")")
                     .to_string()
             })
             .collect::<Vec<String>>()
