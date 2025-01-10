@@ -1,3 +1,3 @@
 pub mod edges;
 pub mod id;
-pub mod vertices;
+pub mod vertex;

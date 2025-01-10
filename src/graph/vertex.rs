@@ -51,7 +51,7 @@ impl Function for CreateVertex {
     fn parameters(&self) -> &'static [Parameter] {
         &[Parameter {
             keyword: "path",
-            kind: kind::ARRAY,
+            kind: kind::ANY,
             required: true,
         }]
     }

@@ -6,7 +6,7 @@ use vrl::value::{Secrets, Value};
 mod utils;
 
 use crate::graph;
-use graph::{edges::CreateEdges, id::RecordId, vertices::CreateVertex};
+use graph::{edges::CreateEdges, id::RecordId, vertex::CreateVertex};
 use utils::{re_edges, re_filter_attribute, re_vertex};
 
 use std::fmt;
