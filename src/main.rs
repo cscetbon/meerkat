@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use async_broadcast;
 use dirs;
 use log::{debug, error};
 use std::collections::HashMap;
@@ -6,7 +7,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::{broadcast, Notify};
+use unicode_bom::Bom;
+
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::Notify;
 
 mod cli;
 mod graph;
@@ -16,31 +20,68 @@ mod prelude;
 mod sources;
 mod utils;
 
-async fn scrape_source_data(path: String, tx: broadcast::Sender<String>, notify: Arc<Notify>) {
+async fn scrape_source_data(
+    path: String,
+    tx: async_broadcast::Sender<serde_json::Value>,
+    notify: Arc<Notify>,
+) {
     // Wait until all subscribers are ready (i.e., Notify is triggered)
+    println!("Waiting on notified");
     notify.notified().await;
-    loop {
-        // println!("Current path: {}", path);
-        let message = "something".to_string();
-        if tx.send(message).is_err() {
-            error!("Failed to send message from {}", path);
+    println!("Got notified");
+    println!("Opening file {path}");
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .expect("Unable to open file");
+
+    println!("File {} opened", path);
+
+    let reader = tokio::io::BufReader::new(file);
+    let mut lines = reader.lines();
+
+    // Read the header line
+    let header = lines
+        .next_line()
+        .await
+        .expect("Unable to read line")
+        .expect("Header is missing");
+    let headers: Vec<&str> = header.split(',').collect();
+    let mut headers = headers;
+    if Bom::from(&headers[0].as_bytes()[0..]) != Bom::Null {
+        headers[0] = &headers[0][3..];
+    }
+    println!("Headers: {:?}", headers);
+
+    while let Some(line) = lines.next_line().await.expect("Unable to read line") {
+        let values: Vec<&str> = line.split(',').collect();
+        let json: serde_json::Value = headers
+            .iter()
+            .cloned()
+            .zip(values.iter().cloned())
+            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+            .into();
+
+        if tx.broadcast(json.clone()).await.is_err() {
+            error!("Failed to send message, will retry");
+            let mut backoff = 1;
+            while tx.try_broadcast(json.clone()).is_err() {
+                error!("Failed to send message from {}", path);
+                tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
+            }
         }
     }
 }
 
 async fn load_data(
-    mut rx: broadcast::Receiver<String>,
+    mut rx: async_broadcast::Receiver<serde_json::Value>,
     notify: Arc<Notify>,
     counter: Arc<AtomicUsize>,
     source_code: &str,
     filter_condition: Option<&str>,
 ) {
-    // Decrement the counter when a subscriber finishes
-    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
-        // If the counter reaches 0, notify the ingestion task
-        notify.notify_one();
-    }
-
     let mut compiled_program = match CompiledProgram::new(source_code, filter_condition) {
         Ok(program) => program,
         Err(e) => {
@@ -53,11 +94,30 @@ async fn load_data(
     };
     debug!("\nCompiled program: \n{:?}", compiled_program);
 
+    // Decrement the counter when a subscriber finishes
+    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // If the counter reaches 0, notify the ingestion task
+        println!("Notify one as we reached the number of threads");
+        notify.notify_one();
+    }
+
+    println!("Starting reading messages");
+    println!("rx is {:?}", rx);
+    // println!("MESSAGE {}", rx.recv().await.unwrap());
     while let Ok(message) = rx.recv().await {
-        if let Err(e) = compiled_program.resolve(serde_json::Value::String(message)) {
-            debug!("Error resolving message: {:?}", e);
+        println!("Received line: {}", message);
+        let wrapped_message = serde_json::json!({ "msg": message });
+        println!("Message passed to resolve: {}", wrapped_message);
+        match compiled_program.resolve(wrapped_message) {
+            Ok(resolved) => {
+                println!("Resolved program: {}", resolved);
+            }
+            Err(e) => {
+                debug!("Error resolving message: {}", e);
+            }
         }
     }
+    println!("Ending load_data process")
 }
 
 #[tokio::main]
@@ -103,7 +163,8 @@ async fn main() {
     let mut source_map: HashMap<
         String,
         (
-            broadcast::Sender<String>,
+            async_broadcast::Sender<serde_json::Value>,
+            async_broadcast::Receiver<serde_json::Value>,
             Arc<Notify>,
             Arc<AtomicUsize>,
             String,
@@ -126,15 +187,17 @@ async fn main() {
         let filter_condition = source.format.filter.clone();
         let load_content = source.format.load.clone();
 
-        let (tx, _) = broadcast::channel(100);
-        if let Some((_, _, counter, _, _)) = source_map.get_mut(&source.path) {
+        if let Some((_, _, _, counter, _, _)) = source_map.get_mut(&path) {
             counter.fetch_add(1, Ordering::SeqCst);
         } else {
+            // let (tx, _) = broadcast::channel(1000);
+            let (tx, rx) = async_broadcast::broadcast(1000);
             let notify = Arc::new(Notify::new());
             source_map.insert(
-                source.path.clone(),
+                path.clone(),
                 (
                     tx.clone(),
+                    rx.clone(),
                     notify.clone(),
                     Arc::new(AtomicUsize::new(1)),
                     load_content,
@@ -144,26 +207,33 @@ async fn main() {
         }
     }
 
-    for (source_path, (tx, notify, _, _, _)) in source_map.iter() {
+    let mut handles = Vec::new();
+
+    for (source_path, (tx, _, notify, _, _, _)) in source_map.iter() {
         let source_path = source_path.clone();
         let tx = tx.clone();
+        println!("tx has been cloned {:?}", tx);
         let notify = notify.clone();
         // Spawn the ingestion task for each source
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             scrape_source_data(source_path, tx, notify).await;
         });
+        handles.push(handle);
     }
 
-    for (_, (tx, notify, counter, source_code, filter_condition)) in source_map.iter() {
+    // for (_, (tx, notify, counter, source_code, filter_condition)) in source_map.iter() {
+    for (_, (_, rx, notify, counter, source_code, filter_condition)) in source_map.iter() {
         for _ in 0..counter.load(Ordering::SeqCst) {
-            let rx = tx.subscribe();
+            let rx = rx.clone();
+            // let rx = tx.subscribe();
+            println!("rx subscribed to tx {:?}", rx);
             let notify = notify.clone();
             let counter = counter.clone();
             let source_code = source_code.clone();
             let filter_condition = filter_condition.clone();
 
             // Spawn a subscriber task for each source
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 load_data(
                     rx,
                     notify,
@@ -173,6 +243,7 @@ async fn main() {
                 )
                 .await;
             });
+            handles.push(handle);
         }
     }
 
@@ -202,5 +273,9 @@ async fn main() {
 
     for pattern in &config.patterns {
         debug!("\nPattern: \n{}", pattern.r#match);
+    }
+
+    for handle in handles {
+        handle.await.expect("Task failed");
     }
 }
