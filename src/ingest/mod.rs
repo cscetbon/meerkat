@@ -42,7 +42,7 @@ impl CompiledProgram {
         ]);
         debug!("source code : \n{}", source_code);
 
-        let mut load_content = "msg = parse_json!(\"message\")".to_string();
+        let mut load_content = String::new();
         if let Some(filter_condition) = filter_condition {
             let filter_code = format!(
                 "if !({}) {{ abort }}",
