@@ -2485,6 +2485,7 @@ dependencies = [
  "async-broadcast",
  "clap",
  "dirs",
+ "encoding_rs",
  "env_logger",
  "lazy_static",
  "log",
@@ -2494,7 +2495,6 @@ dependencies = [
  "serde_yaml",
  "surrealdb",
  "tokio",
- "unicode-bom",
  "vrl",
 ]
 
@@ -4976,12 +4976,6 @@ name = "unicase"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b844d17643ee918803943289730bec8aac480150456169e647ed0b576ba539"
-
-[[package]]
-name = "unicode-bom"
-version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eec5d1121208364f6793f7d2e222bf75a915c19557537745b195b253dd64217"
 
 [[package]]
 name = "unicode-ident"
