@@ -7,7 +7,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use unicode_bom::Bom;
 
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::Notify;
@@ -40,17 +39,15 @@ async fn scrape_source_data(
     let reader = tokio::io::BufReader::new(file);
     let mut lines = reader.lines();
 
-    // Read the header line
-    let header = lines
+    let mut header = lines
         .next_line()
         .await
         .expect("Unable to read line")
         .expect("Header is missing");
+
+    header = utils::remove_bom_with_encoding_rs(&header);
+
     let headers: Vec<&str> = header.split(',').collect();
-    let mut headers = headers;
-    if Bom::from(&headers[0].as_bytes()[0..]) != Bom::Null {
-        headers[0] = &headers[0][3..];
-    }
     println!("Headers: {:?}", headers);
 
     while let Some(line) = lines.next_line().await.expect("Unable to read line") {
