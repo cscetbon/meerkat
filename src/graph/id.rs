@@ -10,7 +10,7 @@ fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> 
             .target()
             .target_get(&target_path)
             .map_err(|err| format!("internal VRL library error: {err}"))?
-            .ok_or_else(|| "no value found for vertex at path".to_string())?;
+            .ok_or_else(|| format!("no value found at path: {:?}", target_path))?;
         record_ids_values.push(value);
     }
     let record_ids_values = if record_ids_values.len() == 1 {
