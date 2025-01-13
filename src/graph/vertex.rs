@@ -18,9 +18,30 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 expected: Kind::object(Collection::any()),
             })?;
         if let Value::Object(map) = vertex {
-            let id = map.get("id").ok_or_else(|| "vertex does not have an id")?;
-            let id = id.as_str().ok_or_else(|| "vertex id must be a string")?;
-            let sql = format!("CREATE {} CONTENT {:?}", id, map);
+            let id = map
+                .get(&KeyString::from("id"))
+                .ok_or_else(|| "vertex does not have an id")?
+                .as_str()
+                .ok_or_else(|| "vertex id must be a string")?
+                .to_string();
+            let content = map
+                .iter()
+                .filter(|(k, v)| {
+                    if k.as_str() == "id" {
+                        return false;
+                    } else if let Value::Object(inner_map) = v {
+                        !inner_map.contains_key(&KeyString::from("id"))
+                    } else {
+                        true
+                    }
+                })
+                .collect::<BTreeMap<&KeyString, &Value>>();
+
+            let sql = format!(
+                "CREATE {} CONTENT {}",
+                id,
+                serde_json::to_value(content).unwrap()
+            );
 
             let mut empty_array = Value::Array(vec![]);
             let sql_queries = ctx
@@ -31,6 +52,9 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 .unwrap_or(&mut empty_array);
             if let Value::Array(ref mut arr) = sql_queries {
                 arr.push(Value::from(sql));
+                for sql_query in arr.iter() {
+                    println!("{}", sql_query.to_string());
+                }
                 return Ok(Value::Array(arr.clone()));
             }
             return Err("sql entry must be an array".into());
