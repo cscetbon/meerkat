@@ -101,23 +101,29 @@ impl EdgeProcessor {
 
         if action_name.starts_with('@') {
             action_name = action[1..].to_string();
-            if action_name.is_empty() {
-                return Err("action cannot be equal to '@'".to_string());
-            }
-            let action_value =
+            let action_value = if action_name.is_empty() {
+                root.clone()
+            } else {
                 Self::extract_id(root, &action_name.parse::<OwnedValuePath>().unwrap())
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(Value::Null)
+            };
 
             if let Value::Object(content) = action_value {
                 action_content = content
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v))
                     .collect::<std::collections::HashMap<_, _>>();
-                if !action_content.contains_key("id") {
-                    return Err(format!("vertex @{action} does not have an id"));
+                if let Some(id_value) = action_content.get("id") {
+                    if action_name.is_empty() {
+                        if let Some(id_str) = id_value.as_str() {
+                            action_name = id_str.split(':').next().unwrap_or("").to_string();
+                        }
+                    }
+                } else {
+                    return Err(format!("edge @{action_name} does not have an id"));
                 }
             } else {
-                return Err(format!("vertex @{action} can't be found"));
+                return Err(format!("edge @{action_name} can't be found"));
             }
         } else {
             action_content.insert("id".to_string(), format!("[{left_id}, {right_id}]").into());
@@ -135,13 +141,13 @@ impl EdgeProcessor {
     ) -> String {
         if edge.contains("<-") {
             format!(
-                "RELATE {left_id}<-{action_name}<-{right_id} CONTENT {:?}",
-                action_content
+                "RELATE {left_id}<-{action_name}<-{right_id} CONTENT {}",
+                serde_json::to_value(action_content).unwrap()
             )
         } else {
             format!(
-                "RELATE {left_id}->{action_name}->{right_id} CONTENT {:?}",
-                action_content
+                "RELATE {left_id}->{action_name}->{right_id} CONTENT {}",
+                serde_json::to_value(action_content).unwrap()
             )
         }
     }

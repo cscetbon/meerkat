@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
@@ -19,7 +20,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             })?;
         if let Value::Object(map) = vertex {
             let id = map
-                .get(&KeyString::from("id"))
+                .get("id")
                 .ok_or_else(|| "vertex does not have an id")?
                 .as_str()
                 .ok_or_else(|| "vertex id must be a string")?
@@ -30,12 +31,12 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                     if k.as_str() == "id" {
                         return false;
                     } else if let Value::Object(inner_map) = v {
-                        !inner_map.contains_key(&KeyString::from("id"))
+                        !inner_map.contains_key("id")
                     } else {
                         true
                     }
                 })
-                .collect::<BTreeMap<&KeyString, &Value>>();
+                .collect::<HashMap<_, _>>();
 
             let sql = format!(
                 "CREATE {} CONTENT {}",
