@@ -46,7 +46,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 for sql_query in arr.iter() {
                     println!("{}", sql_query.to_string());
                 }
-                return Ok(Value::Array(arr.clone()));
+                return Ok(Value::Null);
             }
             return Err("sql entry must be an array".into());
         }
