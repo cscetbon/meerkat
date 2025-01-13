@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::graph::utils::filter_out_sub_objects;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
@@ -17,7 +17,8 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             .ok_or_else(|| ValueError::Expected {
                 got: Kind::null(),
                 expected: Kind::object(Collection::any()),
-            })?;
+            })?
+            .clone();
         if let Value::Object(map) = vertex {
             let id = map
                 .get("id")
@@ -25,18 +26,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 .as_str()
                 .ok_or_else(|| "vertex id must be a string")?
                 .to_string();
-            let content = map
-                .iter()
-                .filter(|(k, v)| {
-                    if k.as_str() == "id" {
-                        return false;
-                    } else if let Value::Object(inner_map) = v {
-                        !inner_map.contains_key("id")
-                    } else {
-                        true
-                    }
-                })
-                .collect::<HashMap<_, _>>();
+            let content = filter_out_sub_objects(map);
 
             let sql = format!(
                 "CREATE {} CONTENT {}",

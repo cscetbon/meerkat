@@ -1,5 +1,7 @@
+use crate::graph::utils::filter_out_sub_objects;
 use lazy_static::lazy_static;
 use regex::Regex;
+use std::collections::HashMap;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
@@ -96,7 +98,7 @@ impl EdgeProcessor {
         left_id: &Value,
         right_id: &Value,
     ) -> Result<(std::collections::HashMap<String, Value>, String), String> {
-        let mut action_content = std::collections::HashMap::new();
+        let mut action_content: HashMap<String, Value> = HashMap::new();
         let mut action_name = action.to_string();
 
         if action_name.starts_with('@') {
@@ -109,16 +111,13 @@ impl EdgeProcessor {
             };
 
             if let Value::Object(content) = action_value {
-                action_content = content
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v))
-                    .collect::<std::collections::HashMap<_, _>>();
-                if let Some(id_value) = action_content.get("id") {
+                if let Some(id_value) = content.get("id") {
                     if action_name.is_empty() {
                         if let Some(id_str) = id_value.as_str() {
                             action_name = id_str.split(':').next().unwrap_or("").to_string();
                         }
                     }
+                    action_content = filter_out_sub_objects(content);
                 } else {
                     return Err(format!("edge @{action_name} does not have an id"));
                 }
@@ -128,7 +127,6 @@ impl EdgeProcessor {
         } else {
             action_content.insert("id".to_string(), format!("[{left_id}, {right_id}]").into());
         }
-
         Ok((action_content, action_name))
     }
 
