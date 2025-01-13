@@ -3,20 +3,33 @@ use vrl::{compiler::expression::Expr, prelude::*};
 fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> Resolved {
     let mut record_ids_values = vec![];
     for id in ids {
-        let target_path = id
-            .external_path()
-            .ok_or_else(|| "path does not exist".to_string())?;
-        let value = ctx
-            .target()
-            .target_get(&target_path)
-            .map_err(|err| format!("internal VRL library error: {err}"))?
-            .ok_or_else(|| format!("no value found at path: {:?}", target_path))?;
-        record_ids_values.push(value);
+        let path = id.path();
+        let val: Value = if let Some(target_path) = id.external_path() {
+            ctx.target()
+                .target_get(&target_path)
+                .map_err(|err| format!("internal VRL library error: {err}"))?
+                .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
+                .clone()
+        } else if let Some(ident) = id.variable_ident() {
+            ctx.state()
+                .variable(ident)
+                .ok_or_else(|| format!("variable not found: {}", ident))?
+                .get(path)
+                .ok_or_else(|| format!("no value found at path: {}", path))?
+                .clone()
+        } else {
+            return Err(format!(
+                "no valid path or variable identifier found for id: {:?}",
+                id
+            )
+            .into());
+        };
+        record_ids_values.push(serde_json::to_string(&val).unwrap());
     }
     let record_ids_values = if record_ids_values.len() == 1 {
-        format!("{:?}", record_ids_values[0])
+        format!("{}", record_ids_values[0])
     } else {
-        format!("{:?}", record_ids_values)
+        format!("[{}]", record_ids_values.join(","))
     };
     Ok(Value::Bytes(format!("{label}:{record_ids_values}").into()))
 }

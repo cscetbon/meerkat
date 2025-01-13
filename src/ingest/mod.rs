@@ -42,11 +42,11 @@ impl CompiledProgram {
         ]);
         debug!("source code : \n{}", source_code);
 
-        let mut load_content = String::new();
-        if let Some(filter_condition) = filter_condition {
+        let mut load_content = "msg = .msg\ndel(.msg)".to_string();
+        if let Some(filter) = filter_condition {
             let filter_code = format!(
-                "if !({}) {{ abort }}",
-                re_filter_attribute.replace_all(filter_condition, "msg.$1")
+                "\nif !({}) {{ abort }}",
+                re_filter_attribute.replace_all(filter, "msg.$1")
             );
             load_content.push_str(&format!("\n{filter_code}"));
         }
