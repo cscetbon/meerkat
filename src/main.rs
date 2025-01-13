@@ -100,7 +100,6 @@ async fn load_data(
 
     println!("Starting reading messages");
     println!("rx is {:?}", rx);
-    // println!("MESSAGE {}", rx.recv().await.unwrap());
     while let Ok(message) = rx.recv().await {
         println!("Received line: {}", message);
         let wrapped_message = serde_json::json!({ "msg": message });
