@@ -139,5 +139,5 @@ patterns:
   - match: |-
       /
         m:movie<-acted_in<-p:person->directed->m:movie
-        + p:person->acted_and_directed->m:movie
+        + p->acted_and_directed->m
       / -> m as movieId, m.title as movie, p as personId, p.name as actor
