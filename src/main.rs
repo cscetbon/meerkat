@@ -169,7 +169,7 @@ async fn main() {
         .collect::<Vec<&str>>()
         .join("\n");
 
-    let mut config: Config =
+    let config: Config =
         serde_yaml::from_str(&config_content_no_comments).expect("Unable to parse config file");
 
     let variables = cli.variable.iter().fold(HashMap::new(), |mut acc, var| {
