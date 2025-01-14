@@ -183,6 +183,8 @@ async fn main() {
         let filter_condition = source.format.filter.clone();
         let load_content = source.format.load.clone();
 
+        // TODO see if there is a way to do it without cloning from the map and using referencees,
+        // that way we don't even need to drop the map
         if let Some((_, _, _, counter, _, _)) = source_map.get_mut(&path) {
             counter.fetch_add(1, Ordering::SeqCst);
         } else {
@@ -271,6 +273,8 @@ async fn main() {
         debug!("\nPattern: \n{}", pattern.r#match);
     }
 
+    // if we don't drop source_map, the program will hang because it contains some handles to receivers
+    drop(source_map);
     for handle in handles {
         handle.await.expect("Task failed");
     }
