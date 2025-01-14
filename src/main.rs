@@ -238,26 +238,7 @@ async fn main() {
     }
 
     for source in config.sources.iter() {
-        // let csv = sources::dataframe_from_csv(&path).await.unwrap();
-        // println!("\nCSV: \n{:?}", csv);
         debug!("\nFilter: \n{:?}", source.format.filter);
-        // Add parsing of current message
-        // replace creation of vertex with a call to create_vertex
-        // create_vertex is responsible for removing any vertex subnode from current node)`
-        // let re: Regex = Regex::new(r"\+\s?@(\w*)\s*").unwrap();
-        // source.format.load = re.replace_all(&source.format.load, "create_vertex(.$1)").to_string();
-
-        // replace `+ @->in_genre->@genre` by a call to create_edges
-        // create_edges("@->in_genre->@genre", .) which would end up running
-        // RELATE .id->in_genre->.genre.id CONTENT {"id": [.id, .genre.id]}
-        // create_edges("@->@in_genre->@genre", .) which would end up running
-        // RELATE .id->in_genre->.genre.id CONTENT @in_genre
-        // replace `+ @movie<-acted_in<-@person->played->@<-has_role<-@movie` by a call to create_edges
-        // create_edges("@movie<-acted_in<-@person->played->@<-has_role<-@movie", .) which would end up running
-        // RELATE .movie.id<-acted_in<-.person.id;
-        // RELATE .person.id->played->.id;
-        // RELATE .id<-has_role<-person.id;
-
         debug!("\nLoad: \n{}", source.format.load);
     }
 
