@@ -1,4 +1,5 @@
 use crate::graph::utils::filter_out_sub_objects;
+use expression::Target;
 use log::debug;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
@@ -10,7 +11,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
     let lookup_buf = path.path();
     debug!("[VRL] create_vertex lookup_buf: {:?}", lookup_buf);
 
-    if let expression::Target::External(prefix) = path.target() {
+    if let Target::External(prefix) = path.target() {
         let vertex = ctx
             .target()
             .target_get(&OwnedTargetPath::root(*prefix))

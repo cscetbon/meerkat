@@ -127,7 +127,7 @@ sources:
     format:
       load: |-
         .id = record_id!("has_rated", [msg.movieId, msg.userId])
-        .rating = msg.rating
+        .rating = to_float!(msg.rating)
         .timestamp = to_int!(msg.timestamp)
         .movie.id = record_id!("movie", [msg.movieId])
         .user = { "id": record_id!("user", [msg.userId]), "name": msg.name }
