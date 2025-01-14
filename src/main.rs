@@ -188,7 +188,6 @@ async fn main() {
         if let Some((_, _, _, counter, _, _)) = source_map.get_mut(&path) {
             counter.fetch_add(1, Ordering::SeqCst);
         } else {
-            // let (tx, _) = broadcast::channel(1000);
             let (tx, rx) = async_broadcast::broadcast(1000);
             let notify = Arc::new(Notify::new());
             source_map.insert(
