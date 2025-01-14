@@ -125,6 +125,46 @@ struct SourceData {
     filter_condition: Option<String>,
 }
 
+fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
+    let mut resolved_path = path.to_string();
+    if let Some(value) = variables.get(&resolved_path) {
+        resolved_path = value.clone();
+    }
+    if resolved_path.starts_with("~") {
+        if let Some(home_dir) = dirs::home_dir() {
+            resolved_path = resolved_path.replacen("~", home_dir.to_str().unwrap(), 1);
+        }
+    }
+    debug!("\nPath {} replaced with {}", path, resolved_path);
+
+    resolved_path
+}
+
+fn insert_source_or_increase_counter(
+    source_map: &mut HashMap<String, SourceData>,
+    path: &str,
+    load_content: String,
+    filter_condition: Option<String>,
+) {
+    if let Some(source_data) = source_map.get_mut(path) {
+        source_data.counter.fetch_add(1, Ordering::SeqCst);
+    } else {
+        let (tx, rx) = async_broadcast::broadcast(1000);
+        let notify = Arc::new(Notify::new());
+        source_map.insert(
+            path.to_string(),
+            SourceData {
+                tx: tx.clone(),
+                rx: rx.clone(),
+                notify: notify.clone(),
+                counter: Arc::new(AtomicUsize::new(1)),
+                load_content,
+                filter_condition,
+            },
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::init();
@@ -168,37 +208,10 @@ async fn main() {
     let mut source_map: HashMap<String, SourceData> = HashMap::new();
 
     for source in config.sources.iter_mut() {
-        let mut path = source.path.clone();
-        if let Some(value) = variables.get(&path) {
-            path = value.clone();
-        }
-        if path.starts_with("~") {
-            if let Some(home_dir) = dirs::home_dir() {
-                path = path.replacen("~", home_dir.to_str().unwrap(), 1);
-            }
-        }
-        debug!("\nPath {} replaced with {}", source.path, path);
-
+        let path = resolve_path(&source.path, &variables);
         let filter_condition = source.format.filter.clone();
         let load_content = source.format.load.clone();
-
-        if let Some(source_data) = source_map.get_mut(&path) {
-            source_data.counter.fetch_add(1, Ordering::SeqCst);
-        } else {
-            let (tx, rx) = async_broadcast::broadcast(1000);
-            let notify = Arc::new(Notify::new());
-            source_map.insert(
-                path.clone(),
-                SourceData {
-                    tx: tx.clone(),
-                    rx: rx.clone(),
-                    notify: notify.clone(),
-                    counter: Arc::new(AtomicUsize::new(1)),
-                    load_content,
-                    filter_condition,
-                },
-            );
-        }
+        insert_source_or_increase_counter(&mut source_map, &path, load_content, filter_condition);
     }
 
     let mut handles = Vec::new();
