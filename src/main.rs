@@ -1,13 +1,13 @@
 use crate::prelude::*;
 use async_broadcast;
 use dirs;
+use itertools::Itertools;
 use log::{debug, error};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::Notify;
 
@@ -116,15 +116,6 @@ async fn load_data(
     println!("Ending load_data process")
 }
 
-struct SourceData {
-    tx: async_broadcast::Sender<serde_json::Value>,
-    rx: async_broadcast::Receiver<serde_json::Value>,
-    notify: Arc<Notify>,
-    counter: Arc<AtomicUsize>,
-    load_content: String,
-    filter_condition: Option<String>,
-}
-
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     let mut resolved_path = path.to_string();
     if let Some(value) = variables.get(&resolved_path) {
@@ -141,27 +132,13 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
 }
 
 fn insert_source_or_increase_counter(
-    source_map: &mut HashMap<String, SourceData>,
+    source_map: &mut HashMap<String, Arc<AtomicUsize>>,
     path: &str,
-    load_content: String,
-    filter_condition: Option<String>,
 ) {
-    if let Some(source_data) = source_map.get_mut(path) {
-        source_data.counter.fetch_add(1, Ordering::SeqCst);
+    if let Some(counter) = source_map.get_mut(path) {
+        counter.fetch_add(1, Ordering::SeqCst);
     } else {
-        let (tx, rx) = async_broadcast::broadcast(1000);
-        let notify = Arc::new(Notify::new());
-        source_map.insert(
-            path.to_string(),
-            SourceData {
-                tx: tx.clone(),
-                rx: rx.clone(),
-                notify: notify.clone(),
-                counter: Arc::new(AtomicUsize::new(1)),
-                load_content,
-                filter_condition,
-            },
-        );
+        source_map.insert(path.to_string(), Arc::new(AtomicUsize::new(1)));
     }
 }
 
@@ -205,53 +182,52 @@ async fn main() {
     debug!("\nVariables: \n{:?}", variables);
     debug!("\nConfig: \n{:?}", config);
 
-    let mut source_map: HashMap<String, SourceData> = HashMap::new();
+    let mut source_map: HashMap<String, Arc<AtomicUsize>> = HashMap::new();
 
-    for source in config.sources.iter_mut() {
+    for source in config.sources.iter() {
         let path = resolve_path(&source.path, &variables);
-        let filter_condition = source.format.filter.clone();
-        let load_content = source.format.load.clone();
-        insert_source_or_increase_counter(&mut source_map, &path, load_content, filter_condition);
+        insert_source_or_increase_counter(&mut source_map, &path);
     }
 
     let mut handles = Vec::new();
 
-    for (source_path, source_data) in source_map.iter() {
-        let source_path = source_path.clone();
-        let tx = source_data.tx.clone();
-        let notify = source_data.notify.clone();
-        // Spawn the ingestion task for each source
-        let handle = tokio::spawn(async move {
-            scrape_source_data(source_path, tx, notify).await;
+    for (path, group) in &config
+        .sources
+        .iter()
+        .chunk_by(|source| resolve_path(&source.path, &variables))
+    {
+        println!("Path: {}", path);
+        let sources: Vec<_> = group.collect();
+        let counter = Arc::new(AtomicUsize::new(sources.len()));
+        let notify = Arc::new(Notify::new());
+        let notify_reader = notify.clone();
+
+        let (tx, rx) = async_broadcast::broadcast(100);
+        let scrape_handle = tokio::spawn(async move {
+            scrape_source_data(path, tx, notify_reader).await;
         });
-        handles.push(handle);
-    }
+        handles.push(scrape_handle);
 
-    for (_, source_data) in source_map.iter() {
-        for _ in 0..source_data.counter.load(Ordering::SeqCst) {
-            let rx = source_data.rx.clone();
-            let notify = source_data.notify.clone();
-            let counter = source_data.counter.clone();
-            let source_code = source_data.load_content.clone();
-            let filter_condition = source_data.filter_condition.clone();
+        for source in sources {
+            let rx = rx.clone();
+            let notify_loader = notify.clone();
+            let counter = counter.clone();
+            let source_code = source.format.load.clone();
+            let filter_condition = source.format.filter.clone();
 
-            // Spawn a subscriber task for each source
-            let handle = tokio::spawn(async move {
+            let load_handle = tokio::spawn(async move {
                 load_data(
                     rx,
-                    notify,
+                    notify_loader,
                     counter,
                     &source_code,
                     filter_condition.as_deref(),
                 )
                 .await;
             });
-            handles.push(handle);
+            handles.push(load_handle);
         }
     }
-
-    // drop souce_map with its existing rx references that must not block the program
-    drop(source_map);
 
     for source in config.sources.iter() {
         debug!("\nFilter: \n{:?}", source.format.filter);
