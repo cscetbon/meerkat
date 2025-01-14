@@ -250,6 +250,9 @@ async fn main() {
         }
     }
 
+    // drop souce_map with its existing rx references that must not block the program
+    drop(source_map);
+
     for source in config.sources.iter() {
         debug!("\nFilter: \n{:?}", source.format.filter);
         debug!("\nLoad: \n{}", source.format.load);
@@ -259,8 +262,6 @@ async fn main() {
         debug!("\nPattern: \n{}", pattern.r#match);
     }
 
-    // if we don't drop source_map, the program will hang because it contains some handles to receivers
-    drop(source_map);
     for handle in handles {
         handle.await.expect("Task failed");
     }
