@@ -64,6 +64,8 @@ impl CompiledProgram {
             .collect::<Vec<String>>()
             .join("\n");
 
+        debug!("\ncompiling this source code : \n{}\n\n", source_code);
+
         let program = compile(&source_code, &functions)
             .map_err(|diagnostics| format!("Error compiling program: {:?}", diagnostics))?;
 

@@ -1,6 +1,8 @@
+use log::debug;
 use vrl::{compiler::expression::Expr, prelude::*};
 
 fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> Resolved {
+    debug!("[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}", label, ids);
     let mut record_ids_values = vec![];
     for id in ids {
         let path = id.path();

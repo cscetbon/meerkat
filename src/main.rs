@@ -25,16 +25,16 @@ async fn scrape_source_data(
     notify: Arc<Notify>,
 ) {
     // Wait until all subscribers are ready (i.e., Notify is triggered)
-    println!("Waiting on notified");
+    debug!("Waiting on notified");
     notify.notified().await;
-    println!("Got notified");
-    println!("Opening file {path}");
+    debug!("Got notified");
+    debug!("Opening file {path}");
 
     let file = tokio::fs::File::open(&path)
         .await
         .expect("Unable to open file");
 
-    println!("File {} opened", path);
+    debug!("File {} opened", path);
 
     let reader = tokio::io::BufReader::new(file);
     let mut lines = reader.lines();
@@ -48,7 +48,7 @@ async fn scrape_source_data(
     header = utils::remove_bom_with_encoding_rs(&header);
 
     let headers: Vec<&str> = header.split(',').collect();
-    println!("Headers: {:?}", headers);
+    debug!("Headers: {:?}", headers);
 
     while let Some(line) = lines.next_line().await.expect("Unable to read line") {
         let values: Vec<&str> = line.split(',').collect();
@@ -70,6 +70,7 @@ async fn scrape_source_data(
             }
         }
     }
+    debug!("Ending scrape_source_data process")
 }
 
 async fn load_data(
@@ -94,26 +95,26 @@ async fn load_data(
     // Decrement the counter when a subscriber finishes
     if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
         // If the counter reaches 0, notify the ingestion task
-        println!("Notify one as we reached the number of threads");
+        debug!("Notify one as we reached the number of threads");
         notify.notify_one();
     }
 
-    println!("Starting reading messages");
-    println!("rx is {:?}", rx);
+    debug!("Starting reading messages");
+    debug!("rx is {:?}", rx);
     while let Ok(message) = rx.recv().await {
-        println!("Received line: {}", message);
+        debug!("Received line: {}", message);
         let wrapped_message = serde_json::json!({ "msg": message });
-        println!("Message passed to resolve: {}", wrapped_message);
+        debug!("Message passed to resolve: {}", wrapped_message);
         match compiled_program.resolve(wrapped_message) {
             Ok(resolved) => {
-                println!("Resolved program: {}", resolved);
+                debug!("Resolved program: {}", resolved);
             }
             Err(e) => {
                 debug!("Error resolving message: {}", e);
             }
         }
     }
-    println!("Ending load_data process")
+    debug!("Ending load_data process")
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
@@ -196,7 +197,7 @@ async fn main() {
         .iter()
         .chunk_by(|source| resolve_path(&source.path, &variables))
     {
-        println!("Path: {}", path);
+        debug!("Path: {}", path);
         let sources: Vec<_> = group.collect();
         let counter = Arc::new(AtomicUsize::new(sources.len()));
         let notify = Arc::new(Notify::new());

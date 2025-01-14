@@ -1,5 +1,6 @@
 use crate::graph::utils::filter_out_sub_objects;
 use lazy_static::lazy_static;
+use log::debug;
 use regex::Regex;
 use std::collections::HashMap;
 use vrl::{
@@ -161,6 +162,7 @@ impl EdgeProcessor {
 
         let mut results = Vec::new();
 
+        debug!("[VRL] create_edges sql_queries:");
         for edge in edges {
             let relate_edge = RelateEdge::parse(&edge)?;
             let left_id = Self::get_vertex_id(&root, &relate_edge.left)?;
@@ -170,6 +172,7 @@ impl EdgeProcessor {
 
             let sql =
                 Self::format_relate(&edge, &left_id, &right_id, &action_content, &action_name);
+            debug!("[VRL] {}", sql);
             results.push(sql);
         }
 

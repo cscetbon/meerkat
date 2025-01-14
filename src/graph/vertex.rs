@@ -1,11 +1,14 @@
 use crate::graph::utils::filter_out_sub_objects;
+use log::debug;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
 };
 
 fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
+    debug!("[VRL] create_vertex: \n\tpath: {:?}", path);
     let lookup_buf = path.path();
+    debug!("[VRL] create_vertex lookup_buf: {:?}", lookup_buf);
 
     if let expression::Target::External(prefix) = path.target() {
         let vertex = ctx
@@ -43,8 +46,9 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 .unwrap_or(&mut empty_array);
             if let Value::Array(ref mut arr) = sql_queries {
                 arr.push(Value::from(sql));
+                debug!("[VRL] create_vertex sql_query:");
                 for sql_query in arr.iter() {
-                    println!("{}", sql_query.to_string());
+                    debug!("[VRL] {}", sql_query.to_string());
                 }
                 return Ok(Value::Null);
             }
