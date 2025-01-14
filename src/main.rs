@@ -116,6 +116,15 @@ async fn load_data(
     println!("Ending load_data process")
 }
 
+struct SourceData {
+    tx: async_broadcast::Sender<serde_json::Value>,
+    rx: async_broadcast::Receiver<serde_json::Value>,
+    notify: Arc<Notify>,
+    counter: Arc<AtomicUsize>,
+    load_content: String,
+    filter_condition: Option<String>,
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::init();
@@ -156,17 +165,7 @@ async fn main() {
     debug!("\nVariables: \n{:?}", variables);
     debug!("\nConfig: \n{:?}", config);
 
-    let mut source_map: HashMap<
-        String,
-        (
-            async_broadcast::Sender<serde_json::Value>,
-            async_broadcast::Receiver<serde_json::Value>,
-            Arc<Notify>,
-            Arc<AtomicUsize>,
-            String,
-            Option<String>,
-        ),
-    > = HashMap::new();
+    let mut source_map: HashMap<String, SourceData> = HashMap::new();
 
     for source in config.sources.iter_mut() {
         let mut path = source.path.clone();
@@ -183,34 +182,31 @@ async fn main() {
         let filter_condition = source.format.filter.clone();
         let load_content = source.format.load.clone();
 
-        // TODO see if there is a way to do it without cloning from the map and using referencees,
-        // that way we don't even need to drop the map
-        if let Some((_, _, _, counter, _, _)) = source_map.get_mut(&path) {
-            counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(source_data) = source_map.get_mut(&path) {
+            source_data.counter.fetch_add(1, Ordering::SeqCst);
         } else {
             let (tx, rx) = async_broadcast::broadcast(1000);
             let notify = Arc::new(Notify::new());
             source_map.insert(
                 path.clone(),
-                (
-                    tx.clone(),
-                    rx.clone(),
-                    notify.clone(),
-                    Arc::new(AtomicUsize::new(1)),
+                SourceData {
+                    tx: tx.clone(),
+                    rx: rx.clone(),
+                    notify: notify.clone(),
+                    counter: Arc::new(AtomicUsize::new(1)),
                     load_content,
                     filter_condition,
-                ),
+                },
             );
         }
     }
 
     let mut handles = Vec::new();
 
-    for (source_path, (tx, _, notify, _, _, _)) in source_map.iter() {
+    for (source_path, source_data) in source_map.iter() {
         let source_path = source_path.clone();
-        let tx = tx.clone();
-        println!("tx has been cloned {:?}", tx);
-        let notify = notify.clone();
+        let tx = source_data.tx.clone();
+        let notify = source_data.notify.clone();
         // Spawn the ingestion task for each source
         let handle = tokio::spawn(async move {
             scrape_source_data(source_path, tx, notify).await;
@@ -218,16 +214,13 @@ async fn main() {
         handles.push(handle);
     }
 
-    // for (_, (tx, notify, counter, source_code, filter_condition)) in source_map.iter() {
-    for (_, (_, rx, notify, counter, source_code, filter_condition)) in source_map.iter() {
-        for _ in 0..counter.load(Ordering::SeqCst) {
-            let rx = rx.clone();
-            // let rx = tx.subscribe();
-            println!("rx subscribed to tx {:?}", rx);
-            let notify = notify.clone();
-            let counter = counter.clone();
-            let source_code = source_code.clone();
-            let filter_condition = filter_condition.clone();
+    for (_, source_data) in source_map.iter() {
+        for _ in 0..source_data.counter.load(Ordering::SeqCst) {
+            let rx = source_data.rx.clone();
+            let notify = source_data.notify.clone();
+            let counter = source_data.counter.clone();
+            let source_code = source_data.load_content.clone();
+            let filter_condition = source_data.filter_condition.clone();
 
             // Spawn a subscriber task for each source
             let handle = tokio::spawn(async move {
