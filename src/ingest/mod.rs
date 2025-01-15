@@ -7,7 +7,7 @@ mod utils;
 
 use crate::graph;
 use graph::{edges::CreateEdges, id::RecordId, vertex::CreateVertex};
-use utils::{re_edges, re_filter_attribute, re_vertex};
+use utils::{re_edges, re_vertex};
 
 use std::fmt;
 
@@ -44,10 +44,7 @@ impl CompiledProgram {
 
         let mut load_content = "msg = .msg\ndel(.msg)".to_string();
         if let Some(filter) = filter_condition {
-            let filter_code = format!(
-                "\nif !({}) {{ abort }}",
-                re_filter_attribute.replace_all(filter, "msg.$1")
-            );
+            let filter_code = format!("\nif !({}) {{ abort }}", filter);
             load_content.push_str(&format!("\n{filter_code}"));
         }
         load_content.push_str(&format!("\n{}", source_code));
