@@ -1,30 +1,38 @@
 use log::debug;
 use vrl::{compiler::expression::Expr, prelude::*};
 
-fn record_id(label: String, ids: &Vec<expression::Query>, ctx: &mut Context) -> Resolved {
+fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> Resolved {
     debug!("[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}", label, ids);
     let mut record_ids_values = vec![];
     for id in ids {
-        let path = id.path();
-        let val: Value = if let Some(target_path) = id.external_path() {
-            ctx.target()
-                .target_get(&target_path)
-                .map_err(|err| format!("internal VRL library error: {err}"))?
-                .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
-                .clone()
-        } else if let Some(ident) = id.variable_ident() {
-            ctx.state()
-                .variable(ident)
-                .ok_or_else(|| format!("variable not found: {}", ident))?
-                .get(path)
-                .ok_or_else(|| format!("no value found at path: {}", path))?
-                .clone()
-        } else {
-            return Err(format!(
-                "no valid path or variable identifier found for id: {:?}",
-                id
-            )
-            .into());
+        let val: Value = match id {
+            Expr::Query(query) => {
+                let target_path = query
+                    .external_path()
+                    .ok_or_else(|| format!("no external path found for query: {:?}", query))?;
+                ctx.target()
+                    .target_get(&target_path)
+                    .map_err(|err| format!("internal VRL library error: {err}"))?
+                    .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
+                    .clone()
+            }
+            Expr::Variable(variable) => variable
+                .resolve(ctx)
+                .map_err(|e| {
+                    format!(
+                        "error when trying to resolve variable {}: {:?}",
+                        variable.ident(),
+                        e
+                    )
+                })?
+                .clone(),
+            _ => {
+                return Err(format!(
+                    "no valid path or variable identifier found for id: {:?}",
+                    id
+                )
+                .into());
+            }
         };
         record_ids_values.push(serde_json::to_string(&val).unwrap());
     }
@@ -105,18 +113,7 @@ impl Function for RecordId {
         arguments: ArgumentList,
     ) -> Compiled {
         let label = arguments.required("label");
-        let ids = arguments
-            .required_array("ids")?
-            .into_iter()
-            .map(|expr| match expr {
-                Expr::Query(query) => Ok(query),
-                expr => Err(function::Error::UnexpectedExpression {
-                    keyword: "ids",
-                    expected: "query",
-                    expr,
-                }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let ids = arguments.required_array("ids")?;
 
         Ok(RecordIdFn { label, ids }.as_expr())
     }
@@ -125,7 +122,7 @@ impl Function for RecordId {
 #[derive(Debug, Clone)]
 struct RecordIdFn {
     label: Box<dyn Expression>,
-    ids: Vec<expression::Query>,
+    ids: Vec<expression::Expr>,
 }
 
 impl FunctionExpression for RecordIdFn {
