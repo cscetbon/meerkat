@@ -8,8 +8,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use tokio::io::AsyncBufReadExt;
 use tokio::sync::Notify;
+use tokio_stream::StreamExt;
 
 mod cli;
 mod graph;
@@ -37,25 +37,15 @@ async fn scrape_source_data(
     debug!("File {} opened", path);
 
     let reader = tokio::io::BufReader::new(file);
-    let mut lines = reader.lines();
+    let mut rdr = csv_async::AsyncReader::from_reader(reader);
+    let headers = rdr.headers().await.expect("Unable to read headers").clone();
+    let mut records = rdr.into_records();
 
-    let mut header = lines
-        .next_line()
-        .await
-        .expect("Unable to read line")
-        .expect("Header is missing");
-
-    header = utils::remove_bom_with_encoding_rs(&header);
-
-    let headers: Vec<&str> = header.split(',').collect();
-    debug!("Headers: {:?}", headers);
-
-    while let Some(line) = lines.next_line().await.expect("Unable to read line") {
-        let values: Vec<&str> = line.split(',').collect();
+    while let Some(record) = records.next().await {
+        let record = record.expect("Unable to read record");
         let json: serde_json::Value = headers
             .iter()
-            .cloned()
-            .zip(values.iter().cloned())
+            .zip(record.iter())
             .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
             .collect::<serde_json::Map<String, serde_json::Value>>()
             .into();
