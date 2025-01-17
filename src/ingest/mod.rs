@@ -2,7 +2,7 @@ use log::{debug, warn};
 use std::collections::BTreeMap;
 use vrl::compiler::runtime::{Runtime, Terminate};
 use vrl::compiler::{compile, Function, Program, TargetValue, TimeZone};
-use vrl::prelude::ExpressionError;
+use vrl::diagnostic::Formatter;
 use vrl::value::{Secrets, Value};
 mod utils;
 
@@ -90,54 +90,17 @@ impl CompiledProgram {
             .resolve(&mut target_value, &self.program, &self.timezone)
             .map_err(|e| match e {
                 Terminate::Abort { .. } => "The statement has been aborted".to_string(),
-                Terminate::Error(ExpressionError::Error {
-                    message, labels, ..
-                }) => {
-                    if let Some(span) = labels
-                        .iter()
-                        .find(|label| label.primary)
-                        .map(|label| label.span)
-                    {
-                        let start = span.start();
-                        let end = span.end();
-                        let mut line_start = start;
-                        let mut line_end = end;
-
-                        while line_start > 0 && self.source_code.as_bytes()[line_start - 1] != b'\n'
-                        {
-                            line_start -= 1;
-                        }
-                        while line_end < self.source_code.len()
-                            && self.source_code.as_bytes()[line_end] != b'\n'
-                        {
-                            line_end += 1;
-                        }
-
-                        let line = &self.source_code[line_start..line_end];
-                        let mut caret_line = String::new();
-                        for _ in line_start..start {
-                            caret_line.push(' ');
-                        }
-                        for _ in start..end {
-                            caret_line.push('^');
-                        }
-
-                        format!(
-                            "Error resolving event: {}\n{}\n{} {}",
-                            message,
-                            line,
-                            caret_line,
-                            labels
-                                .iter()
-                                .find(|label| label.primary)
-                                .map(|label| &label.message)
-                                .unwrap_or(&"".to_string())
-                        )
-                    } else {
-                        format!("Error resolving event: {}", message)
-                    }
+                Terminate::Error(err) => {
+                    let err = Formatter::new(
+                        &self.source_code,
+                        vrl::diagnostic::Diagnostic::from(
+                            Box::new(err) as Box<dyn vrl::diagnostic::DiagnosticMessage>
+                        ),
+                    )
+                    .colored()
+                    .to_string();
+                    format!("source execution failed: {}", err)
                 }
-                _ => format!("Error resolving event: {:?}", e),
             })?;
 
         Ok(target_value.value)
