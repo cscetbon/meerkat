@@ -72,11 +72,8 @@ async fn load_data(
 ) {
     let mut compiled_program = match CompiledProgram::new(source_code, filter_condition) {
         Ok(program) => program,
-        Err(e) => {
-            error!(
-                "Failed to compile source code:\n{}\n\nError details:\n{:?}\n\nExiting...",
-                source_code, e
-            );
+        Err(_) => {
+            error!("failed to compile source code, exiting...");
             std::process::exit(1);
         }
     };

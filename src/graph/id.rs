@@ -7,14 +7,27 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
     for id in ids {
         let val: Value = match id {
             Expr::Query(query) => {
-                let target_path = query
-                    .external_path()
-                    .ok_or_else(|| format!("no external path found for query: {:?}", query))?;
-                ctx.target()
-                    .target_get(&target_path)
-                    .map_err(|err| format!("internal VRL library error: {err}"))?
-                    .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
-                    .clone()
+                if let Some(target_path) = query.external_path() {
+                    ctx.target()
+                        .target_get(&target_path)
+                        .map_err(|err| format!("internal VRL library error: {err}"))?
+                        .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
+                        .clone()
+                } else if let Some(ident) = query.variable_ident() {
+                    let path = query.path();
+                    ctx.state()
+                        .variable(ident)
+                        .ok_or_else(|| format!("variable not found: {}", ident))?
+                        .get(path)
+                        .ok_or_else(|| format!("no value found at path: {}", path))?
+                        .clone()
+                } else {
+                    return Err(format!(
+                        "no valid path or variable identifier found for query: {:?}",
+                        query
+                    )
+                    .into());
+                }
             }
             Expr::Variable(variable) => variable
                 .resolve(ctx)
@@ -114,6 +127,14 @@ impl Function for RecordId {
     ) -> Compiled {
         let label = arguments.required("label");
         let ids = arguments.required_array("ids")?;
+        if ids.is_empty() {
+            return Err(function::Error::InvalidArgument {
+                keyword: "ids",
+                value: "array cannot be empty".into(),
+                error: r#""ids" array cannot be empty"#,
+            }
+            .into());
+        }
 
         Ok(RecordIdFn { label, ids }.as_expr())
     }
