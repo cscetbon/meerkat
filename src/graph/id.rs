@@ -49,10 +49,9 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
         };
         record_ids_values.push(serde_json::to_string(&val).unwrap());
     }
-    let record_ids_values = if record_ids_values.len() == 1 {
-        format!("{}", record_ids_values[0])
-    } else {
-        format!("[{}]", record_ids_values.join(","))
+    let record_ids_values = match record_ids_values.len() {
+        1 => record_ids_values[0].clone(),
+        _ => format!("[{}]", record_ids_values.join(",")),
     };
     Ok(Value::Bytes(format!("{label}:{record_ids_values}").into()))
 }
