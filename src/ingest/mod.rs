@@ -1,8 +1,9 @@
-use log::{debug, warn};
+use log::{debug, error, warn};
 use std::collections::BTreeMap;
 use vrl::compiler::runtime::{Runtime, Terminate};
 use vrl::compiler::{compile, Function, Program, TargetValue, TimeZone};
-use vrl::diagnostic::Formatter;
+use vrl::diagnostic::{Diagnostic, DiagnosticMessage, Formatter};
+use vrl::prelude::ExpressionError;
 use vrl::value::{Secrets, Value};
 mod utils;
 
@@ -79,30 +80,44 @@ impl CompiledProgram {
         })
     }
 
-    pub fn resolve(&mut self, event: serde_json::Value) -> Result<Value, String> {
+    pub fn resolve(&mut self, event: serde_json::Value) {
         let mut target_value = TargetValue {
             value: Value::from(event),
             metadata: Value::Object(BTreeMap::new()),
             secrets: Secrets::new(),
         };
 
-        self.runtime
+        if let Err(e) = self
+            .runtime
             .resolve(&mut target_value, &self.program, &self.timezone)
-            .map_err(|e| match e {
-                Terminate::Abort { .. } => "The statement has been aborted".to_string(),
-                Terminate::Error(err) => {
-                    let err = Formatter::new(
-                        &self.source_code,
-                        vrl::diagnostic::Diagnostic::from(
-                            Box::new(err) as Box<dyn vrl::diagnostic::DiagnosticMessage>
-                        ),
-                    )
-                    .colored()
-                    .to_string();
-                    format!("source execution failed: {}", err)
+        {
+            match e {
+                Terminate::Abort(err) => {
+                    debug!(
+                        "aborting message: {}, event: {}",
+                        self.fmt_err(err),
+                        target_value.value
+                    );
                 }
-            })?;
+                Terminate::Error(err) => {
+                    error!(
+                        "error resolving message: {}, event: {}",
+                        self.fmt_err(err),
+                        target_value.value
+                    );
+                }
+            }
+        }
 
-        Ok(target_value.value)
+        debug!("resolved program: {}", target_value.value);
+    }
+
+    fn fmt_err(&mut self, err: ExpressionError) -> String {
+        Formatter::new(
+            &self.source_code,
+            Diagnostic::from(Box::new(err) as Box<dyn DiagnosticMessage>),
+        )
+        .colored()
+        .to_string()
     }
 }

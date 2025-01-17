@@ -95,14 +95,7 @@ async fn load_data(
         debug!("Received line: {}", message);
         let wrapped_message = serde_json::json!({ "msg": message });
         debug!("Message passed to resolve: {}", wrapped_message);
-        match compiled_program.resolve(wrapped_message) {
-            Ok(resolved) => {
-                debug!("Resolved program: {}", resolved);
-            }
-            Err(e) => {
-                debug!("Error resolving message: {}", e);
-            }
-        }
+        compiled_program.resolve(wrapped_message);
     }
     debug!("Ending load_data process")
 }
