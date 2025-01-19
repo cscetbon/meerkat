@@ -38,22 +38,17 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 serde_json::to_value(content).unwrap()
             );
 
-            let mut empty_array = Value::Array(vec![]);
-            let sql_queries = ctx
-                .target_mut()
-                .target_get_mut(&OwnedTargetPath::event(
-                    "._meerkat_".parse::<OwnedValuePath>().unwrap(),
-                ))?
-                .unwrap_or(&mut empty_array);
-            if let Value::Array(ref mut arr) = sql_queries {
+            let target = ctx.target_mut();
+            let meerkat_path =
+                OwnedTargetPath::event("._meerkat_".parse::<OwnedValuePath>().unwrap());
+            if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
                 arr.push(Value::from(sql));
                 debug!("[VRL] create_vertex sql_query:");
-                for sql_query in arr.iter() {
-                    debug!("[VRL] {}", sql_query.to_string());
-                }
+                debug!("[VRL] {:?}", arr);
                 return Ok(Value::Null);
             }
-            return Err("sql entry must be an array".into());
+            target.target_insert(&meerkat_path, Value::Array(vec![Value::from(sql)]))?;
+            return Ok(Value::Null);
         }
         return Err("vertex must be an object".into());
     }

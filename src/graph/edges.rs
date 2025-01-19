@@ -176,19 +176,17 @@ impl EdgeProcessor {
             results.push(sql);
         }
 
-        let mut empty_array = Value::Array(vec![]);
-        let sql_queries = ctx
-            .target_mut()
-            .target_get_mut(&OwnedTargetPath::event(
-                "._meerkat_".parse::<OwnedValuePath>().unwrap(),
-            ))?
-            .unwrap_or(&mut empty_array);
-        if let Value::Array(ref mut arr) = sql_queries {
-            for relate in results {
-                arr.push(Value::from(relate));
-            }
+        let target = ctx.target_mut();
+        let meerkat_path = OwnedTargetPath::event("._meerkat_".parse::<OwnedValuePath>().unwrap());
+        if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
+            arr.extend(results.into_iter().map(Value::from));
+            debug!("[VRL] data in arr: {:?}", arr);
             return Ok(Value::Array(arr.clone()));
         }
+        target.target_insert(
+            &meerkat_path,
+            Value::Array(results.into_iter().map(Value::from).collect()),
+        )?;
 
         Ok(Value::Null)
     }
