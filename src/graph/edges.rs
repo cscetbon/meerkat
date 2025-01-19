@@ -182,7 +182,7 @@ impl EdgeProcessor {
         if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
             arr.extend(results.into_iter().map(Value::from));
             debug!("[VRL] data in arr: {:?}", arr);
-            return Ok(Value::Array(arr.clone()));
+            return Ok(Value::Null);
         }
         target.target_insert(
             &meerkat_path,
