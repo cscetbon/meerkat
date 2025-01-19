@@ -128,6 +128,7 @@ impl EdgeProcessor {
         } else {
             action_content.insert("id".to_string(), format!("[{left_id}, {right_id}]").into());
         }
+        action_content.remove("_meerkat_");
         Ok((action_content, action_name))
     }
 
