@@ -49,24 +49,23 @@ sources:
   - type: file
     path: $movie_file
     format: # type would default to csv if $movie_file ends up with csv
-      filter: .Entity == "Movie"
+      filter: msg.Entity == "Movie"
       load: |
-        # Automatically done depending on the chosen source but can be overwritten
-        # msg = parse_json!("message")
+        del(msg.name); del(msg.born); del(msg.bornIn); del(msg.died); del(msg.Work); del(msg.role)
         . = msg
-        del(.name); del(.born); del(.bornIn); del(.died); del(.Work); del(.role)
         .id = record_id!("movie", [.movieId])
-        .budget = to_int!(.budget)
+        .budget = to_int(.budget) ?? null
         .countries = split(.countries, "|") ?? []
-        .imdbRating = to_float!(.imdbRating)
-        .imdbVotes = to_int!(.imdbVotes)
+        .genres = split(.genres, "|") ?? []
+        .imdbRating = to_float(.imdbRating) ?? null
+        .imdbVotes = to_int(.imdbVotes) ?? null
         .languages = split(.languages, "|") ?? []
-        .revenue = to_int!(.revenue)
-        .runtime = to_int!(.runtime)
+        .revenue = to_int(.revenue) ?? null
+        .runtime = to_int(.runtime) ?? null
         .year = to_int!(.year)
         + @
 
-        for_each(array!(.genres)) -> |_, value| {
+        for_each(array(.genres)) -> |_, value| {
             .genre.id = record_id!("genre", [value])
             + @genre
             + @->in_genre->@genre
@@ -75,8 +74,9 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity == "Person"
+      filter: msg.Entity == "Person"
       load: |-
+        . = msg
         .id = record_id!("person", [msg.tmdbId])
         .born = msg.born
         .bornIn = msg.bornIn
@@ -91,23 +91,24 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity = "Join" && .Work = "Acting"
-  #     load: |-
-  #       .id = record_id("acted_in", [msg.tmdbId, msg.movieId, msg.role])
-  #       .tmdbId = msg.tmdbId
-  #       .role = msg.role
-  #       .person.id = record_id("person", [.tmdbId])
-  #       .person.name = msg.tmdbName
-  #       .movie.id = record_id("movie", [msg.movieId])
-  #       + @person->@->@movie
+      filter:
+        msg.Entity == "Join" && msg.Work == "Acting"
+        # load: |-
+        #   .id = record_id!("acted_in", [msg.tmdbId, msg.movieId, msg.role])
+        #   .tmdbId = msg.tmdbId
+        #   .role = msg.role
+        #   .person.id = record_id("person", [.tmdbId])
+        #   .person.name = msg.tmdbName
+        #   .movie.id = record_id("movie", [msg.movieId])
+        #   + @person->@->@movie
 
-  # We could also write it that way but it adds more edges than we need
-  # We keep the complicated one for our development
+      # We could also write it that way but it adds more edges than we need
+      # We keep the complicated one for our development
       load: |-
         .id = record_id!("role", [msg.tmdbId, msg.movieId, msg.role])
         .tmdbId = msg.tmdbId
         .role = msg.role
-        .person.id = record_id("person", [.tmdbId])
+        .person.id = record_id!("person", [.tmdbId])
         .person.name = msg.tmdbName
         .movie.id = record_id!("movie", [msg.movieId])
         + @
@@ -116,10 +117,10 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter: .Entity == "Join" && .Work == "Directing"
+      filter: msg.Entity == "Join" && msg.Work == "Directing"
       load: |-
         .id = record_id!("person", [msg.tmdbId])
-        movie.id = record_id!("movie", [msg.movieId])
+        .movie.id = record_id!("movie", [msg.movieId])
         + @->directed->@movie
 
   - type: file
