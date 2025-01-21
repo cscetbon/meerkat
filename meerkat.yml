@@ -10,12 +10,11 @@
 # + is used to create vertices or edges:
 #   + @person
 #   + @person->rated->@movie
-#   + @person->@rated->@movie # Needed to add properties on edge rated
+#   + @person->@rated->@movie # Here properties of rated are stored in the edge
 # And we can mix all those:
 #   + @
-#   + @<-rated<-user->submitted->rating<-has_rating<-@movie
-#   + @<-rated<-user->submitted->rating<-has_rating<-@
-#   + @<-rated<-user->@submitted->@rating
+#   + @<-rated<-@user->submitted->rating<-has_rating<-@
+#   + @<-rated<-@user->@submitted->@rating
 # Edges can be created separately from vertices, just make sure you create them at some point
 #   Potentially in one load you have `+ @person->rated->@movie` and in another load you have `+ @person`
 #
