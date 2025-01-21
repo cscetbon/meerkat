@@ -90,19 +90,8 @@ sources:
   - type: file
     path: $movie_file
     format:
-      filter:
-        msg.Entity == "Join" && msg.Work == "Acting"
-        # load: |-
-        #   .id = record_id!("acted_in", [msg.tmdbId, msg.movieId, msg.role])
-        #   .tmdbId = msg.tmdbId
-        #   .role = msg.role
-        #   .person.id = record_id("person", [.tmdbId])
-        #   .person.name = msg.tmdbName
-        #   .movie.id = record_id("movie", [msg.movieId])
-        #   + @person->@->@movie
-
-      # We could also write it that way but it adds more edges than we need
-      # We keep the complicated one for our development
+      filter: msg.Entity == "Join" && msg.Work == "Acting"
+      # This conf adds way more more edges than we need but we keep it during our dev
       load: |-
         .id = record_id!("role", [msg.tmdbId, msg.movieId, msg.role])
         .tmdbId = msg.tmdbId
@@ -112,6 +101,14 @@ sources:
         .movie.id = record_id!("movie", [msg.movieId])
         + @
         + @movie<-acted_in<-@person->played->@<-has_role<-@movie
+      # load: |-
+      #   .id = record_id!("acted_in", [msg.tmdbId, msg.movieId, msg.role])
+      #   .tmdbId = msg.tmdbId
+      #   .role = msg.role
+      #   .person.id = record_id("person", [.tmdbId])
+      #   .person.name = msg.tmdbName
+      #   .movie.id = record_id("movie", [msg.movieId])
+      #   + @person->@->@movie
 
   - type: file
     path: $movie_file
