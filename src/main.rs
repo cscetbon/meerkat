@@ -112,17 +112,6 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     resolved_path
 }
 
-fn insert_source_or_increase_counter(
-    source_map: &mut HashMap<String, Arc<AtomicUsize>>,
-    path: &str,
-) {
-    if let Some(counter) = source_map.get_mut(path) {
-        counter.fetch_add(1, Ordering::SeqCst);
-    } else {
-        source_map.insert(path.to_string(), Arc::new(AtomicUsize::new(1)));
-    }
-}
-
 #[tokio::main]
 async fn main() {
     env_logger::init();
@@ -162,13 +151,6 @@ async fn main() {
 
     debug!("\nVariables: \n{:?}", variables);
     debug!("\nConfig: \n{:?}", config);
-
-    let mut source_map: HashMap<String, Arc<AtomicUsize>> = HashMap::new();
-
-    for source in config.sources.iter() {
-        let path = resolve_path(&source.path, &variables);
-        insert_source_or_increase_counter(&mut source_map, &path);
-    }
 
     let mut handles = Vec::new();
 
