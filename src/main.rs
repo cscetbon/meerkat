@@ -4,6 +4,8 @@ use dirs;
 use itertools::Itertools;
 use log::{debug, error};
 use std::collections::HashMap;
+use std::panic;
+use std::process;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -175,6 +177,10 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
 
 #[tokio::main]
 async fn main() {
+    panic::set_hook(Box::new(|panic_info| {
+        eprintln!("Panic occurred: {:?}", panic_info);
+        process::abort();
+    }));
     env_logger::init();
 
     let cli = Cli::parse();
