@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
 };
 use surrealdb::engine::any::Any;
-use surrealdb::Surreal;
+use surrealdb::{RecordId, Surreal};
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 
@@ -95,7 +95,65 @@ async fn load_data(
         debug!("Received line: {}", message);
         let wrapped_message = serde_json::json!({ "msg": message });
         debug!("Message passed to resolve: {}", wrapped_message);
-        compiled_program.resolve(wrapped_message);
+        match compiled_program.resolve(wrapped_message) {
+            Ok(resolved_message) => {
+                debug!("Message resolved successfully: {:?}", resolved_message);
+                let meerkat = resolved_message.get("_meerkat_");
+
+                if let Some(vertices) = meerkat.and_then(|m| m.get("vertices")) {
+                    let vertices = vertices.as_array().unwrap();
+                    for vertex in vertices {
+                        let vertex_id = vertex.get("id").unwrap();
+                        let vertex_id_map = vertex_id
+                            .as_object()
+                            .expect("vertex_id should be a map with one element");
+                        let (key, value) = vertex_id_map
+                            .iter()
+                            .next()
+                            .expect("vertex_id map should have one element");
+                        let vertex_id: RecordId = format!("{key}:{value:?}")
+                            .parse()
+                            .expect("couldn't parse RecordId");
+
+                        let content = vertex.get("content").unwrap();
+                        let output: Result<
+                            std::option::Option<serde_json::Value>,
+                            surrealdb::Error,
+                        > = db.upsert(&vertex_id).content(content.clone()).await;
+                        match output {
+                            Ok(_) => {
+                                debug!("Vertex created successfully: {}", vertex_id)
+                            }
+                            Err(err) => {
+                                error!("Failed to create vertex {}: {}", vertex_id, err)
+                            }
+                        }
+                    }
+                }
+
+                if let Some(edges) = meerkat.and_then(|m| m.get("edges")) {
+                    for edge in edges.as_array().unwrap() {
+                        let from = edge.get("from").unwrap().as_str().unwrap();
+                        let to = edge.get("to").unwrap().as_str().unwrap();
+                        let name = edge.get("name").unwrap().as_str().unwrap();
+                        let direction = edge.get("direction").unwrap().as_str().unwrap();
+                        let content = edge.get("content").unwrap();
+                        let query = format!(
+                            "RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",
+                        );
+                        match db.query(&query).await {
+                            Ok(_) => {
+                                debug!("Edge created successfully: {}{}{}", from, direction, to)
+                            }
+                            Err(err) => {
+                                error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => error!("{err}"),
+        }
     }
     debug!("Ending load_data process")
 }
@@ -152,6 +210,17 @@ async fn main() {
         acc
     });
 
+    let db = database::Database::new(
+        &cli.db_url,
+        cli.db_ns,
+        cli.db_name,
+        cli.db_user,
+        cli.db_password,
+    )
+    .await
+    .expect("Unable to connect to database")
+    .client;
+
     debug!("\nVariables: \n{:?}", variables);
     debug!("\nConfig: \n{:?}", config);
 
@@ -180,6 +249,7 @@ async fn main() {
             let counter = counter.clone();
             let source_code = source.format.load.clone();
             let filter_condition = source.format.filter.clone();
+            let db_clone = db.clone();
 
             let load_handle = tokio::spawn(async move {
                 load_data(
@@ -188,6 +258,7 @@ async fn main() {
                     counter,
                     &source_code,
                     filter_condition.as_deref(),
+                    db_clone,
                 )
                 .await;
             });
