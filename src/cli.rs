@@ -10,6 +10,16 @@ pub struct Cli {
     pub config: String,
     #[arg(long)]
     pub variable: Vec<String>,
+    #[arg(long, default_value = "mem://")]
+    pub db_url: String,
+    #[arg(long, default_value = "myns")]
+    pub db_ns: Option<String>,
+    #[arg(long, default_value = "mydb")]
+    pub db_name: Option<String>,
+    #[arg(long, default_value = None)]
+    pub db_user: Option<String>,
+    #[arg(long, default_value = None)]
+    pub db_password: Option<String>,
 }
 
 fn default_config_path() -> String {
