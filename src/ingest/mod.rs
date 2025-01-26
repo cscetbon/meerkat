@@ -88,35 +88,40 @@ impl CompiledProgram {
         })
     }
 
-    pub fn resolve(&mut self, event: serde_json::Value) {
+    pub fn resolve(&mut self, event: serde_json::Value) -> Result<serde_json::Value, String> {
         let mut target_value = TargetValue {
             value: Value::from(event),
             metadata: Value::Object(BTreeMap::new()),
             secrets: Secrets::new(),
         };
 
-        if let Err(e) = self
+        match self
             .runtime
             .resolve(&mut target_value, &self.program, &self.timezone)
         {
-            match e {
-                Terminate::Abort(err) => {
-                    debug!(
-                        "aborting message: {}, event: {}",
-                        self.fmt_err(err),
-                        target_value.value
-                    );
-                }
-                Terminate::Error(err) => {
-                    error!(
-                        "error resolving message: {}, event: {}",
-                        self.fmt_err(err),
-                        target_value.value
-                    );
-                }
+            Ok(_) => {
+                debug!("resolved program: {}", target_value.value);
+                Ok(target_value
+                    .value
+                    .try_into()
+                    .map_err(|err: vrl::value::value::StdError| {
+                        error!("Error converting value: {}", err);
+                        err.to_string()
+                    })?)
             }
-        } else {
-            debug!("resolved program: {}", target_value.value);
+            Err(Terminate::Abort(err)) => {
+                debug!(
+                    "aborting message: {}, event: {}",
+                    self.fmt_err(err),
+                    target_value.value
+                );
+                Ok(serde_json::Value::Null)
+            }
+            Err(Terminate::Error(err)) => Err(format!(
+                "error resolving message: {}, event: {}",
+                self.fmt_err(err),
+                target_value.value
+            )),
         }
     }
 

@@ -132,26 +132,6 @@ impl EdgeProcessor {
         Ok((action_content, action_name))
     }
 
-    fn format_relate(
-        edge: &str,
-        left_id: &Value,
-        right_id: &Value,
-        action_content: &std::collections::HashMap<String, Value>,
-        action_name: &str,
-    ) -> String {
-        if edge.contains("<-") {
-            format!(
-                "RELATE {left_id}<-{action_name}<-{right_id} CONTENT {}",
-                serde_json::to_value(action_content).unwrap()
-            )
-        } else {
-            format!(
-                "RELATE {left_id}->{action_name}->{right_id} CONTENT {}",
-                serde_json::to_value(action_content).unwrap()
-            )
-        }
-    }
-
     fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
         let edges = Self::get_edges(value.to_string())?;
 
@@ -163,25 +143,28 @@ impl EdgeProcessor {
 
         let mut results = Vec::new();
 
-        debug!("[VRL] create_edges sql_queries:");
+        debug!("[VRL] create_edges:");
         for edge in edges {
             let relate_edge = RelateEdge::parse(&edge)?;
             let left_id = Self::get_vertex_id(&root, &relate_edge.left)?;
             let right_id = Self::get_vertex_id(&root, &relate_edge.right)?;
             let (action_content, action_name) =
                 Self::get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
-
-            let sql =
-                Self::format_relate(&edge, &left_id, &right_id, &action_content, &action_name);
-            debug!("[VRL] {}", sql);
-            results.push(sql);
+            let e = serde_json::json!({
+                "from": left_id,
+                "to": right_id,
+                "name": action_name,
+                "direction": if edge.contains("<-") { "<-" } else { "->" },
+                "content": action_content,
+            });
+            results.push(e);
         }
 
         let target = ctx.target_mut();
-        let meerkat_path = OwnedTargetPath::event("._meerkat_".parse::<OwnedValuePath>().unwrap());
+        let meerkat_path =
+            OwnedTargetPath::event("._meerkat_.edges".parse::<OwnedValuePath>().unwrap());
         if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
             arr.extend(results.into_iter().map(Value::from));
-            debug!("[VRL] data in arr: {:?}", arr);
             return Ok(Value::Null);
         }
         target.target_insert(

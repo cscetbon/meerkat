@@ -47,13 +47,18 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
                 .into());
             }
         };
-        record_ids_values.push(serde_json::to_string(&val).unwrap());
+
+        record_ids_values.push(val);
     }
     let record_ids_values = match record_ids_values.len() {
         1 => record_ids_values[0].clone(),
-        _ => format!("[{}]", record_ids_values.join(",")),
+        _ => Value::Array(record_ids_values),
     };
-    Ok(Value::Bytes(format!("{label}:{record_ids_values}").into()))
+    debug!(
+        "[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}",
+        label, record_ids_values
+    );
+    Ok(Value::from(serde_json::json!({ label: record_ids_values })))
 }
 
 #[derive(Clone, Copy, Debug)]
