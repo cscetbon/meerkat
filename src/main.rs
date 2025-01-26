@@ -8,13 +8,15 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use surrealdb::engine::any::Any;
+use surrealdb::Surreal;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 
 mod cli;
+mod database;
 mod graph;
 mod ingest;
-use ingest::CompiledProgram;
 mod prelude;
 mod sources;
 mod utils;
@@ -69,8 +71,9 @@ async fn load_data(
     counter: Arc<AtomicUsize>,
     source_code: &str,
     filter_condition: Option<&str>,
+    db: Surreal<Any>,
 ) {
-    let mut compiled_program = match CompiledProgram::new(source_code, filter_condition) {
+    let mut compiled_program = match ingest::CompiledProgram::new(source_code, filter_condition) {
         Ok(program) => program,
         Err(_) => {
             error!("failed to compile source code, exiting...");
