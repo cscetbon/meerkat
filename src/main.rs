@@ -111,7 +111,7 @@ async fn load_data(
                             .iter()
                             .next()
                             .expect("vertex_id map should have one element");
-                        let vertex_id: RecordId = format!("{key}:{value:?}")
+                        let vertex_id: RecordId = format!("{key}:{value}")
                             .parse()
                             .expect("couldn't parse RecordId");
 
