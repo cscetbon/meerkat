@@ -1,4 +1,4 @@
-use crate::graph::utils::filter_out_sub_objects;
+use crate::graph::utils::remove_sub_objects;
 use lazy_static::lazy_static;
 use log::debug;
 use regex::Regex;
@@ -118,7 +118,7 @@ impl EdgeProcessor {
                             action_name = id_str.split(':').next().unwrap_or("").to_string();
                         }
                     }
-                    action_content = filter_out_sub_objects(content);
+                    action_content = remove_sub_objects(content);
                 } else {
                     return Err(format!("edge @{action_name} does not have an id"));
                 }

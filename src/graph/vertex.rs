@@ -1,4 +1,4 @@
-use crate::graph::utils::filter_out_sub_objects;
+use crate::graph::utils::remove_sub_objects;
 use expression::Target;
 use log::debug;
 use vrl::{
@@ -27,10 +27,8 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             let id = map
                 .get("id")
                 .ok_or_else(|| "vertex does not have an id")?
-                .as_str()
-                .ok_or_else(|| "vertex id must be a string")?
-                .to_string();
-            let content = filter_out_sub_objects(map);
+                .clone();
+            let content = remove_sub_objects(map);
 
             let sql = format!(
                 "CREATE {} CONTENT {}",
