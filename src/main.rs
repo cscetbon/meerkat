@@ -141,6 +141,7 @@ async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             let direction = edge.get("direction").unwrap().as_str().unwrap();
             let content = edge.get("content").unwrap();
             let query = format!("RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",);
+            debug!("Query: {}", query);
             match db.query(&query).await {
                 Ok(_) => {
                     debug!("Edge created successfully: {}{}{}", from, direction, to)
@@ -171,7 +172,7 @@ fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
     let node_id: RecordId = format!("{key}:{value}")
         .parse()
         .expect("couldn't parse RecordId");
-    debug!("Node ID: {:?}", node_id);
+    debug!("RecordId: {:?}", node_id);
     node_id
 }
 
