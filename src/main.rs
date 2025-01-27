@@ -100,54 +100,57 @@ async fn load_data(
         match compiled_program.resolve(wrapped_message) {
             Ok(resolved_message) => {
                 debug!("Message resolved successfully: {:?}", resolved_message);
-                let meerkat = resolved_message.get("_meerkat_");
-
-                if let Some(vertices) = meerkat.and_then(|m| m.get("vertices")) {
-                    let vertices = vertices.as_array().unwrap();
-                    for vertex in vertices {
-                        let vertex_id = get_node_id(vertex, "id".to_string());
-                        let content = vertex.get("content").unwrap();
-                        let output: Result<
-                            std::option::Option<serde_json::Value>,
-                            surrealdb::Error,
-                        > = db.upsert(&vertex_id).content(content.clone()).await;
-                        match output {
-                            Ok(_) => {
-                                debug!("Vertex created successfully: {}", vertex_id)
-                            }
-                            Err(err) => {
-                                error!("Failed to create vertex {}: {}", vertex_id, err)
-                            }
-                        }
-                    }
-                }
-
-                if let Some(edges) = meerkat.and_then(|m| m.get("edges")) {
-                    for edge in edges.as_array().unwrap() {
-                        println!("Edge: {:?}", edge);
-                        let from = get_node_id(edge, "from".to_string());
-                        let to = get_node_id(edge, "to".to_string());
-                        let name = edge.get("name").unwrap().as_str().unwrap();
-                        let direction = edge.get("direction").unwrap().as_str().unwrap();
-                        let content = edge.get("content").unwrap();
-                        let query = format!(
-                            "RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",
-                        );
-                        match db.query(&query).await {
-                            Ok(_) => {
-                                debug!("Edge created successfully: {}{}{}", from, direction, to)
-                            }
-                            Err(err) => {
-                                error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
-                            }
-                        }
-                    }
+                if let Some(graph_data) = resolved_message.get("_meerkat_") {
+                    process_vertices(graph_data, &db).await;
+                    process_edges(graph_data, &db).await;
                 }
             }
             Err(err) => error!("{err}"),
         }
     }
     debug!("Ending load_data process")
+}
+
+async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
+    if let Some(vertices) = graph_data.get("vertices") {
+        let vertices = vertices.as_array().unwrap();
+        for vertex in vertices {
+            let vertex_id = get_node_id(vertex, "id".to_string());
+            let content = vertex.get("content").unwrap();
+            let output: Result<std::option::Option<serde_json::Value>, surrealdb::Error> =
+                db.update(&vertex_id).merge(content.clone()).await;
+            match output {
+                Ok(_) => {
+                    debug!("Vertex updated successfully: {}", vertex_id)
+                }
+                Err(err) => {
+                    error!("Failed to update vertex {}: {}", vertex_id, err)
+                }
+            }
+        }
+    }
+}
+
+async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
+    if let Some(edges) = graph_data.get("edges") {
+        for edge in edges.as_array().unwrap() {
+            println!("Edge: {:?}", edge);
+            let from = get_node_id(edge, "from".to_string());
+            let to = get_node_id(edge, "to".to_string());
+            let name = edge.get("name").unwrap().as_str().unwrap();
+            let direction = edge.get("direction").unwrap().as_str().unwrap();
+            let content = edge.get("content").unwrap();
+            let query = format!("RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",);
+            match db.query(&query).await {
+                Ok(_) => {
+                    debug!("Edge created successfully: {}{}{}", from, direction, to)
+                }
+                Err(err) => {
+                    error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
+                }
+            }
+        }
+    }
 }
 
 fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
