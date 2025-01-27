@@ -105,18 +105,7 @@ async fn load_data(
                 if let Some(vertices) = meerkat.and_then(|m| m.get("vertices")) {
                     let vertices = vertices.as_array().unwrap();
                     for vertex in vertices {
-                        let vertex_id = vertex.get("id").unwrap();
-                        let vertex_id_map = vertex_id
-                            .as_object()
-                            .expect("vertex_id should be a map with one element");
-                        let (key, value) = vertex_id_map
-                            .iter()
-                            .next()
-                            .expect("vertex_id map should have one element");
-                        let vertex_id: RecordId = format!("{key}:{value}")
-                            .parse()
-                            .expect("couldn't parse RecordId");
-
+                        let vertex_id = get_node_id(vertex, "id".to_string());
                         let content = vertex.get("content").unwrap();
                         let output: Result<
                             std::option::Option<serde_json::Value>,
@@ -135,8 +124,9 @@ async fn load_data(
 
                 if let Some(edges) = meerkat.and_then(|m| m.get("edges")) {
                     for edge in edges.as_array().unwrap() {
-                        let from = edge.get("from").unwrap().as_str().unwrap();
-                        let to = edge.get("to").unwrap().as_str().unwrap();
+                        println!("Edge: {:?}", edge);
+                        let from = get_node_id(edge, "from".to_string());
+                        let to = get_node_id(edge, "to".to_string());
                         let name = edge.get("name").unwrap().as_str().unwrap();
                         let direction = edge.get("direction").unwrap().as_str().unwrap();
                         let content = edge.get("content").unwrap();
@@ -158,6 +148,28 @@ async fn load_data(
         }
     }
     debug!("Ending load_data process")
+}
+
+fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
+    let node_id = node.get(field).unwrap();
+    let node_id_map = node_id
+        .as_object()
+        .expect("node ID should be a map with one element");
+    debug!("Node ID map: {:?}", node_id_map);
+    let (key, value) = node_id_map
+        .iter()
+        .next()
+        .expect("node ID map should have one element");
+    debug!("node ID {key}:{value}");
+    let value = match &value {
+        serde_json::Value::String(s) => s.clone(),
+        _ => value.to_string(),
+    };
+    let node_id: RecordId = format!("{key}:{value}")
+        .parse()
+        .expect("couldn't parse RecordId");
+    debug!("Node ID: {:?}", node_id);
+    node_id
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
