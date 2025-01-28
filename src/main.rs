@@ -111,12 +111,23 @@ async fn load_data(
     debug!("Ending load_data process")
 }
 
+fn enrich_with_timestamp(content: &mut serde_json::Value) {
+    if let serde_json::Value::Object(ref mut map) = *content {
+        map.insert(
+            "timestamp".to_string(),
+            chrono::Utc::now().to_rfc3339().into(),
+        );
+    }
+}
+
 async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(vertices) = graph_data.get("vertices") {
         let vertices = vertices.as_array().unwrap();
         for vertex in vertices {
             let vertex_id = get_node_id(vertex, "id".to_string());
-            let content = vertex.get("content").unwrap();
+            let mut content = vertex.get("content").unwrap().clone();
+            enrich_with_timestamp(&mut content);
+            debug!("Upserting Vertex {} with content {}", vertex_id, content);
             let output: Result<std::option::Option<serde_json::Value>, surrealdb::Error> =
                 db.update(&vertex_id).merge(content.clone()).await;
             match output {
@@ -134,12 +145,14 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
 async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(edges) = graph_data.get("edges") {
         for edge in edges.as_array().unwrap() {
-            println!("Edge: {:?}", edge);
+            debug!("Edge: {:?}", edge);
             let from = get_node_id(edge, "from".to_string());
             let to = get_node_id(edge, "to".to_string());
             let name = edge.get("name").unwrap().as_str().unwrap();
             let direction = edge.get("direction").unwrap().as_str().unwrap();
-            let content = edge.get("content").unwrap();
+            let mut content = edge.get("content").unwrap().clone();
+            enrich_with_timestamp(&mut content);
+            debug!("Upserting Edge {} with content {}", name, content);
             let query = format!("RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",);
             debug!("Query: {}", query);
             match db.query(&query).await {
