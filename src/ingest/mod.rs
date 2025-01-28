@@ -9,9 +9,8 @@ mod utils;
 
 use crate::graph;
 use graph::{edges::CreateEdges, id::RecordId, vertex::CreateVertex};
-use utils::{re_edges, re_vertex};
-
 use std::fmt;
+use utils::{re_edges, re_vertex};
 
 pub struct CompiledProgram {
     program: Program,

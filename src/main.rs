@@ -129,10 +129,10 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             enrich_with_timestamp(&mut content);
             debug!("Upserting Vertex {} with content {}", vertex_id, content);
             let output: Result<std::option::Option<serde_json::Value>, surrealdb::Error> =
-                db.update(&vertex_id).merge(content.clone()).await;
+                db.upsert(&vertex_id).merge(content).await;
             match output {
                 Ok(_) => {
-                    debug!("Vertex updated successfully: {}", vertex_id)
+                    debug!("Vertex updated successfully: {}", vertex_id);
                 }
                 Err(err) => {
                     error!("Failed to update vertex {}: {}", vertex_id, err)
