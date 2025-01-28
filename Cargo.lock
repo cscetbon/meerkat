@@ -2512,6 +2512,7 @@ name = "meerkat-mini"
 version = "0.1.0"
 dependencies = [
  "async-broadcast",
+ "chrono",
  "clap",
  "csv-async",
  "dirs",
