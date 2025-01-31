@@ -19,6 +19,7 @@ mod cli;
 mod database;
 mod graph;
 mod ingest;
+mod pattern;
 mod prelude;
 mod sources;
 mod utils;
