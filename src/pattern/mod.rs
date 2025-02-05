@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lazy_static::lazy_static;
+use log::{debug, warn};
 use regex::Regex;
 use serde::Deserialize;
 use surrealdb::engine::any::Any;
+use surrealdb::sql::Value;
 use surrealdb::Surreal;
+// use surrealdb::{Surreal, Value};
 
 lazy_static! {
     static ref RE_EDGES_PATTERN: Regex = Regex::new(r#"
@@ -27,22 +30,15 @@ lazy_static! {
         timestamp: d'2025-01-20T01:12:50.665Z'
     }
 */
+
+// Is derived from Notification<Value>, extracting what is needed here
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
 enum Event {
     Edge {
-        id: String,
-        r#in: String,
-        out: String,
-        timestamp: String,
-        #[serde(flatten)]
-        extra: HashMap<String, serde_json::Value>,
-    },
-    Vertex {
-        id: String,
-        timestamp: String,
-        #[serde(flatten)]
-        extra: HashMap<String, serde_json::Value>,
+        id: Value,
+        r#in: Value,
+        out: Value,
+        timestamp: Value,
     },
 }
 
@@ -52,42 +48,64 @@ enum Direction {
     Right,
 }
 
-#[derive(Debug, Clone)]
-struct VertexPattern {
-    alias: Option<String>,
-    table: Option<String>,
-    conditions: Option<String>,
-}
-
-impl VertexPattern {
-    fn new(alias: Option<String>, table: Option<String>, conditions: Option<String>) -> Self {
-        VertexPattern {
-            alias,
-            table,
-            conditions,
+impl ToString for Direction {
+    fn to_string(&self) -> String {
+        match self {
+            Direction::Left => "<-".to_string(),
+            Direction::Right => "->".to_string(),
         }
     }
 }
 
-// TODO: there is at least an alias or a table. It there is an alias but not table then the table is figured out automagically
+#[derive(Debug, Clone)]
+struct AliasInfo {
+    alias: Option<String>,
+    in_cache: bool,
+}
+
+// TODO: If there is an alias but not table then the table is figured out automagically
 #[derive(Debug, Clone)]
 struct EdgePattern {
-    v1_alias: Option<String>,
+    v1_alias_info: AliasInfo,
     v1_table: String,
     edge: String,
     conditions: Option<String>,
     direction: Direction,
-    v2_alias: Option<String>,
+    v2_alias_info: AliasInfo,
     v2_table: String,
 }
 
-#[derive(Debug, Clone)]
-enum Pattern {
-    Vertex(VertexPattern),
-    Edge(EdgePattern),
-}
-
 impl EdgePattern {
+    fn new(
+        v1_alias: Option<String>,
+        v1_table: String,
+        edge: String,
+        conditions: Option<String>,
+        direction: Direction,
+        v2_alias: Option<String>,
+        v2_table: String,
+    ) -> Result<Self, String> {
+        if v1_alias.is_none() && v2_alias.is_none() {
+            return Err("at least one alias must be provided".to_string());
+        }
+
+        Ok(EdgePattern {
+            v1_alias_info: AliasInfo {
+                alias: v1_alias,
+                in_cache: false,
+            },
+            v1_table,
+            edge,
+            conditions,
+            direction,
+            v2_alias_info: AliasInfo {
+                alias: v2_alias,
+                in_cache: false,
+            },
+            v2_table,
+        })
+    }
+
     fn with_reversed_direction(&self) -> EdgePattern {
         let mut new_pattern = self.clone();
         new_pattern.direction = match self.direction {
@@ -95,11 +113,19 @@ impl EdgePattern {
             Direction::Right => Direction::Left,
         };
 
-        std::mem::swap(&mut new_pattern.v1_alias, &mut new_pattern.v2_alias);
+        std::mem::swap(
+            &mut new_pattern.v1_alias_info,
+            &mut new_pattern.v2_alias_info,
+        );
         std::mem::swap(&mut new_pattern.v1_table, &mut new_pattern.v2_table);
 
         new_pattern
     }
+}
+
+#[derive(Debug, Clone)]
+enum Pattern {
+    Edge(EdgePattern),
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +149,11 @@ pub struct PatternMatcher {
     db: Surreal<Any>,
 }
 
+enum MatchType {
+    PreUpdate(Value),
+    PostUpdate(Value),
+}
+
 impl PatternMatcher {
     fn new(input: &str, db: Surreal<Any>) -> Self {
         println!("input: {}", input);
@@ -141,30 +172,48 @@ impl PatternMatcher {
             p:person->directed->m
         */
         patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias: Some("u".to_string()),
+            v1_alias_info: AliasInfo {
+                alias: Some("u".to_string()),
+                in_cache: false,
+            },
             v1_table: "user".to_string(),
             edge: "has_rated".to_string(),
             conditions: Some("where rating >= 4".to_string()),
             direction: Direction::Right,
-            v2_alias: Some("m".to_string()),
+            v2_alias_info: AliasInfo {
+                alias: Some("m".to_string()),
+                in_cache: false,
+            },
             v2_table: "movie".to_string(),
         }));
         patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias: Some("p".to_string()),
+            v1_alias_info: AliasInfo {
+                alias: Some("p".to_string()),
+                in_cache: false,
+            },
             v1_table: "person".to_string(),
             edge: "acted_in".to_string(),
             conditions: None,
             direction: Direction::Left,
-            v2_alias: Some("m".to_string()),
+            v2_alias_info: AliasInfo {
+                alias: Some("m".to_string()),
+                in_cache: false,
+            },
             v2_table: "movie".to_string(),
         }));
         patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias: Some("p".to_string()),
+            v1_alias_info: AliasInfo {
+                alias: Some("p".to_string()),
+                in_cache: false,
+            },
             v1_table: "person".to_string(),
             edge: "directed".to_string(),
             conditions: None,
             direction: Direction::Right,
-            v2_alias: Some("m".to_string()),
+            v2_alias_info: AliasInfo {
+                alias: Some("m".to_string()),
+                in_cache: false,
+            },
             //TODO:  if not set it is automatically figured out during setup
             v2_table: "movie".to_string(),
         }));
@@ -214,11 +263,219 @@ impl PatternMatcher {
         }
     }
 
-    pub fn match_event(&self, event: &Event) -> Option<Vec<(String, String)>> {
-        let mut alias_map = HashMap::new();
-        let mut queries_before = Vec::new();
-        let mut queries_after = Vec::new();
+    /*
+        This function is used to order the patterns based on the alias_map
+        If the alias_map contains only the alias of the first vertex of the edge then the edge is ordered first
+        If the alias_map contains only the alias of the second vertex of the edge then the edge is ordered last
+        If the alias_map contains the aliases of both vertices of the edge then the edge is not modified
+    */
+    fn order_patterns(
+        patterns: &Vec<EdgePattern>,
+        alias_map: &HashMap<Value, Value>,
+    ) -> Vec<EdgePattern> {
+        let mut ordered_patterns = Vec::new();
 
+        for edge_pattern in patterns {
+            let mut new_pattern = edge_pattern.clone();
+            let mut v1_alias_is_none = false;
+
+            if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
+                if alias_map.contains_key(&Value::from(v1_alias.clone())) {
+                    new_pattern.v1_alias_info.in_cache = true;
+                }
+            } else {
+                v1_alias_is_none = true;
+            }
+
+            if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
+                if alias_map.contains_key(&Value::from(v2_alias.clone())) {
+                    new_pattern.v2_alias_info.in_cache = true;
+                }
+            }
+
+            if (v1_alias_is_none || !new_pattern.v1_alias_info.in_cache)
+                && new_pattern.v2_alias_info.in_cache
+            {
+                new_pattern = edge_pattern.with_reversed_direction();
+            }
+
+            ordered_patterns.push(new_pattern);
+        }
+
+        ordered_patterns
+    }
+
+    fn get_alias_value_from_cache<'a>(
+        alias_map: &'a HashMap<Value, Value>,
+        alias: String,
+    ) -> &'a Value {
+        alias_map.get(&Value::from(alias)).unwrap()
+    }
+
+    async fn is_valid(&self, query: String) -> Option<bool> {
+        let mut result = self.db.query(query).await.ok()?;
+        Some(result.take::<Option<bool>>(0).ok()?.unwrap_or(false))
+    }
+
+    async fn match_edges(
+        &self,
+        patterns: &Vec<EdgePattern>,
+        alias_map: HashMap<Value, Value>,
+        update_type: MatchType,
+        matched_index: usize,
+    ) -> Option<HashMap<Value, Value>> {
+        if patterns.is_empty() {
+            return None;
+        }
+        debug!("matched_index: {:?}", matched_index);
+        let original_alias_map = alias_map.clone();
+        let mut alias_map = alias_map.clone();
+
+        let (cmp, timestamp) = match update_type {
+            MatchType::PreUpdate(timestamp) => ("<", timestamp),
+            MatchType::PostUpdate(timestamp) => ("<=", timestamp),
+        };
+
+        let mut patterns_to_process = patterns.clone();
+
+        let matched_pattern = patterns_to_process.swap_remove(matched_index);
+
+        if cmp == "<" {
+            let direction = matched_pattern.direction.to_string();
+            let query = format!(
+                "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} contains {}",
+                alias_map.get(&Value::from(matched_pattern.v1_alias_info.alias.clone()))?,
+                matched_pattern.edge,
+                matched_pattern.v2_table,
+                alias_map.get(&Value::from(matched_pattern.v2_alias_info.alias.clone()))?,
+            );
+            let mut result = self.db.query(query).await.ok()?;
+            if !result.take::<Option<bool>>(0).ok()?.unwrap_or(false) {
+                return None;
+            }
+        }
+
+        let mut no_more_work = false;
+
+        loop {
+            if patterns_to_process.is_empty() {
+                break;
+            }
+            if no_more_work {
+                // last iteration didn't do anything
+                return None;
+            }
+            no_more_work = true;
+            // sort patterns based on known aliases. if an alias is known then we would at least have v1 set
+            patterns_to_process = Self::order_patterns(&patterns_to_process, &alias_map);
+            let mut remaining_patterns = Vec::new();
+            let mut collected_alias_map = HashMap::new();
+
+            for edge_pattern in patterns_to_process.iter() {
+                let new_pattern = edge_pattern.clone();
+                let direction = new_pattern.direction.to_string();
+
+                let mut grouped_patterns: HashMap<
+                    (String, Option<String>, String),
+                    Vec<EdgePattern>,
+                > = HashMap::new();
+
+                if edge_pattern.v1_alias_info.in_cache {
+                    no_more_work = false;
+                    let v1_alias = edge_pattern.v1_alias_info.alias.clone().unwrap();
+
+                    if edge_pattern.v2_alias_info.in_cache {
+                        // Not sure when this guy should be triggered
+                        // It should happen for the current event but we already took care earlier
+                        warn!("we got both v1 and v2 aliases in cache!");
+                        let v2_alias = edge_pattern.v2_alias_info.alias.clone().unwrap();
+                        let v1 = Self::get_alias_value_from_cache(&alias_map, v1_alias.clone());
+                        let v2 = Self::get_alias_value_from_cache(&alias_map, v2_alias.clone());
+
+                        let query = format!(
+                            "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} contains {}",
+                            v1, edge_pattern.edge, edge_pattern.v2_table, v2,
+                        );
+
+                        if !self.is_valid(query).await? {
+                            dbg!(format!("(v1({v1}), v2({v2})) is not valid"));
+                            return None;
+                        }
+                        continue;
+                    } else {
+                        let key = (
+                            v1_alias.clone(),
+                            edge_pattern.v2_alias_info.alias.clone(),
+                            edge_pattern.v2_table.clone(),
+                        );
+                        grouped_patterns
+                            .entry(key)
+                            .or_insert_with(Vec::new)
+                            .push(new_pattern);
+
+                        for (key, group) in grouped_patterns {
+                            let (v1_alias, v2_alias_info, v2_table) = key;
+                            let v1 = Self::get_alias_value_from_cache(&alias_map, v1_alias.clone());
+
+                            match v2_alias_info {
+                                Some(v2_alias) => {
+                                    let queries: Vec<String> = group.iter().map(|pattern| {
+                                        format!(
+                                            "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{}",
+                                            v1, pattern.edge, v2_table
+                                        )
+                                    }).collect();
+
+                                    let mut results = HashSet::new();
+                                    for query in queries {
+                                        let mut result = self.db.query(query).await.ok()?;
+                                        let v: Vec<Value> = result.take(0).ok()?;
+                                        results.extend(v.into_iter());
+                                    }
+
+                                    if let Value::Array(a) = collected_alias_map
+                                        .entry(Value::from(v2_alias.clone()))
+                                        .or_insert_with(|| Value::from(Vec::<Value>::new()))
+                                    {
+                                        if !a.is_empty() {
+                                            *a = a
+                                                .iter()
+                                                .cloned()
+                                                .filter(|item| results.contains(item))
+                                                .collect::<Vec<_>>()
+                                                .into();
+                                        } else {
+                                            let intersection =
+                                                results.into_iter().collect::<Vec<_>>();
+                                            a.extend(intersection);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let query = format!(
+                                        "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} != []",
+                                        v1, edge_pattern.edge, v2_table,
+                                    );
+
+                                    if !self.is_valid(query).await? {
+                                        dbg!(format!("(v1{v1}, None) is not valid"));
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    remaining_patterns.push(new_pattern);
+                    continue;
+                }
+            }
+            alias_map.extend(collected_alias_map.clone());
+        }
+        Some(HashMap::new())
+    }
+
+    pub async fn match_event(&self, event: &Event) -> Option<Vec<(String, String)>> {
         // Events are received by live query or other process
 
         /*
@@ -227,13 +484,6 @@ impl PatternMatcher {
                 id: directed:9qneextk5eaybx4q606u,
                 in: person:13,
                 out: movie:3,
-                timestamp: d'2025-01-20T01:12:50.665Z',
-                ...
-            }
-
-            Example of an event for a vertex
-            {
-                id: person:13,
                 timestamp: d'2025-01-20T01:12:50.665Z',
                 ...
             }
@@ -246,151 +496,125 @@ impl PatternMatcher {
         */
 
         // Step 1: Match the event against the patterns to find the initial match
-        match &event {
-            Event::Edge {
-                id,
-                r#in,
-                out,
-                timestamp,
-                extra,
-            } => {
-                for pattern in &self.patterns {
-                    if let Pattern::Edge(edge_pattern) = pattern {
-                        if !id.contains(&edge_pattern.edge) {
-                            continue;
-                        }
-                        match edge_pattern.direction {
-                            Direction::Right => {
-                                if r#in.contains(&edge_pattern.v1_table)
-                                    && out.contains(&edge_pattern.v2_table)
-                                {
-                                    alias_map.insert(
-                                        edge_pattern.v1_alias.clone().unwrap(),
-                                        r#in.clone(),
-                                    );
-                                    alias_map.insert(edge_pattern.v2_alias.clone(), out.clone());
-                                    break;
-                                }
-                            }
-                            Direction::Left => {
-                                if r#in.contains(&edge_pattern.v2_table)
-                                    && out.contains(&edge_pattern.v1_table)
-                                {
-                                    alias_map.insert(edge_pattern.v2_alias.clone(), r#in.clone());
-                                    alias_map.insert(
-                                        edge_pattern.v1_alias.clone().unwrap(),
-                                        out.clone(),
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Event::Vertex {
-                id,
-                timestamp,
-                extra,
-            } => {
-                for pattern in &self.patterns {
-                    if let Pattern::Vertex(vertex_pattern) = pattern {
-                        if id.contains(&vertex_pattern.table.clone().unwrap())
-                            || id.contains(&vertex_pattern.alias.clone().unwrap())
-                        {
-                            alias_map.insert(vertex_pattern.alias.clone().unwrap(), id.clone());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let mut alias_map: HashMap<Value, Value> = HashMap::new();
+        let matched_index = Self::get_matched_pattern_index_and_store_aliases(
+            &event,
+            &self.patterns,
+            &mut alias_map,
+        )
+        .expect("we should have a match");
 
-        if alias_map.is_empty() {
-            return None;
-        }
+        let mut patterns = self.patterns.clone();
+        let edge_patterns: Vec<EdgePattern> = patterns
+            .iter()
+            .filter_map(|pattern| match pattern {
+                Pattern::Edge(edge_pattern) => Some(edge_pattern.clone()),
+                _ => None,
+            })
+            .collect();
 
-        // Step 2: Rewrite other patterns that depend on any of those vertices
-        for pattern in &self.patterns {
-            if alias_map.contains_key(&pattern.v1_alias.clone().unwrap())
-                || alias_map.contains_key(&pattern.v2_alias.clone())
-            {
-                let mut new_pattern = pattern.clone();
-                if alias_map.contains_key(&pattern.v1_alias.clone().unwrap()) {
-                    new_pattern.v1_alias =
-                        Some(alias_map[&pattern.v1_alias.clone().unwrap()].clone());
-                }
-                if alias_map.contains_key(&pattern.v2_alias.clone()) {
-                    new_pattern.v2_alias = alias_map[&pattern.v2_alias.clone()].clone();
-                }
-
-                let query_before = format!(
-                    "SELECT <-( {} where timestamp < {} )<-{} as {} FROM {}:{}",
-                    new_pattern.edge,
-                    timestamp,
-                    new_pattern.v2_table,
-                    new_pattern.v2_alias,
-                    new_pattern
-                        .v1_table
-                        .as_ref()
-                        .unwrap_or(&new_pattern.v1_alias.clone().unwrap()),
-                    event.out
-                );
-                let query_after = format!(
-                    "SELECT <-( {} where timestamp <= {} )<-{} as {} FROM {}:{}",
-                    new_pattern.edge,
-                    timestamp,
-                    new_pattern.v2_table,
-                    new_pattern.v2_alias,
-                    new_pattern
-                        .v1_table
-                        .as_ref()
-                        .unwrap_or(&new_pattern.v1_alias.clone().unwrap()),
-                    event.out
-                );
-                queries_before.push(query_before);
-                queries_after.push(query_after);
-            }
-        }
-
-        // Step 3: Run the queries to get the other values before and after the event timestamp
-        let results_before = self.run_queries(&queries_before);
-        let results_after = self.run_queries(&queries_after);
+        let Event::Edge { timestamp, .. } = event;
+        let pre_update_matches = self
+            .match_edges(
+                &mut edge_patterns.clone(),
+                alias_map.clone(),
+                MatchType::PreUpdate(Value::from(timestamp.clone())),
+                matched_index,
+            )
+            .await?;
+        let post_update_matches = self
+            .match_edges(
+                &mut edge_patterns,
+                alias_map.clone(),
+                MatchType::PostUpdate(Value::from(timestamp.clone())),
+                matched_index,
+            )
+            .await?;
 
         // Step 4: Compare the results to find new matches
-        let mut matches = Vec::new();
-        for (alias, value) in &alias_map {
-            matches.push((alias.clone(), value.clone()));
-        }
+        let mut new_matches = Vec::new();
 
-        for result in results_after {
-            if !results_before.contains(&result) {
-                matches.push(result);
+        for (alias, pre_value) in &pre_update_matches {
+            if let Some(post_value) = post_update_matches.get(alias) {
+                if pre_value != post_value {
+                    let mut record = HashMap::new();
+                    record.insert(alias.clone(), pre_value.clone());
+                    new_matches.push(record);
+                }
             }
         }
 
-        if matches.is_empty() {
+        if new_matches.is_empty() {
             None
         } else {
-            Some(matches)
+            Some(new_matches)
         }
     }
 
-    fn run_queries(&self, queries: &Vec<String>) -> Vec<(String, String)> {
-        // Implement the logic to run the queries and return the results
-        // For now, we'll return an empty vector as a placeholder
-        Vec::new()
+    fn get_matched_pattern_index_and_store_aliases(
+        event: &Event,
+        patterns: &[Pattern],
+        alias_map: &mut HashMap<Value, Value>,
+    ) -> Option<usize> {
+        match &event {
+            Event::Edge { id, r#in, out, .. } => patterns.iter().position(|pattern| {
+                let Pattern::Edge(edge_pattern) = pattern;
+                if id.to_string().contains(&edge_pattern.edge) {
+                    match edge_pattern.direction {
+                        Direction::Right => {
+                            if r#in == &Value::from(edge_pattern.v1_table.clone())
+                                && out == &Value::from(edge_pattern.v2_table.clone())
+                            {
+                                if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
+                                    alias_map
+                                        .insert(Value::from(v1_alias.clone()), r#in.clone().into());
+                                }
+                                if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
+                                    alias_map
+                                        .insert(Value::from(v2_alias.clone()), out.clone().into());
+                                }
+                                return true;
+                            }
+                        }
+                        Direction::Left => {
+                            if r#in == &Value::from(edge_pattern.v2_table.clone())
+                                && out == &Value::from(edge_pattern.v1_table.clone())
+                            {
+                                if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
+                                    alias_map
+                                        .insert(Value::from(v2_alias.clone()), r#in.clone().into());
+                                }
+                                if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
+                                    alias_map
+                                        .insert(Value::from(v1_alias.clone()), out.clone().into());
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use surrealdb::engine::any::Any;
+    use surrealdb::Surreal;
+
+    fn create_test_db() -> Surreal<Any> {
+        // Create a mock or in-memory instance of SurrealDB for testing
+        Surreal::init()
+    }
 
     #[test]
     fn test_pattern_matcher_constructor_basic() {
         let input = "/edge1->edge2/ -> output1 as var1, output2 as var2";
-        let pattern_matcher = PatternMatcher::new(input);
+        let db = create_test_db();
+        let pattern_matcher = PatternMatcher::new(input, db);
 
         assert_eq!(pattern_matcher.patterns.len(), 2);
         assert_eq!(pattern_matcher.outputs.len(), 2);
@@ -400,7 +624,8 @@ mod tests {
     fn test_pattern_matcher_constructor_with_conditions() {
         let input =
             "/edge1->(has_rated where score >= 4)->edge2/ -> output1 as var1, output2 as var2";
-        let pattern_matcher = PatternMatcher::new(input);
+        let db = create_test_db();
+        let pattern_matcher = PatternMatcher::new(input, db);
 
         assert_eq!(pattern_matcher.patterns.len(), 2);
         assert_eq!(pattern_matcher.outputs.len(), 2);
@@ -409,7 +634,8 @@ mod tests {
     #[test]
     fn test_pattern_matcher_constructor_empty_input() {
         let input = "/ / -> ";
-        let pattern_matcher = PatternMatcher::new(input);
+        let db = create_test_db();
+        let pattern_matcher = PatternMatcher::new(input, db);
 
         assert_eq!(pattern_matcher.patterns.len(), 0);
         assert_eq!(pattern_matcher.outputs.len(), 0);
@@ -418,7 +644,8 @@ mod tests {
     #[test]
     fn test_pattern_matcher_constructor_single_pattern() {
         let input = "/edge1/ -> output1 as var1";
-        let result = std::panic::catch_unwind(|| PatternMatcher::new(input));
+        let db = create_test_db();
+        let result = std::panic::catch_unwind(|| PatternMatcher::new(input, db));
 
         assert!(result.is_err(), "Expected PatternMatcher::new to panic");
     }
@@ -426,7 +653,8 @@ mod tests {
     #[test]
     fn test_pattern_matcher_constructor_multiple_patterns() {
         let input = "/edge1->edge2->edge3/ -> output1 as var1, output2 as var2, output3 as var3";
-        let pattern_matcher = PatternMatcher::new(input);
+        let db = create_test_db();
+        let pattern_matcher = PatternMatcher::new(input, db);
 
         assert_eq!(pattern_matcher.patterns.len(), 3);
         assert_eq!(pattern_matcher.outputs.len(), 3);
