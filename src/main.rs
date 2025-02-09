@@ -19,7 +19,7 @@ mod cli;
 mod database;
 mod graph;
 mod ingest;
-mod pattern;
+mod pattern_matcher;
 mod prelude;
 mod sources;
 mod utils;
