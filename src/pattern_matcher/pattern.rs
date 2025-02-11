@@ -531,16 +531,12 @@ impl PatternMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surrealdb::engine::local::{Db, Mem};
+    use surrealdb::engine::any::connect;
     use surrealdb::Surreal;
 
-    async fn get_db() -> surrealdb::Result<Surreal<Db>> {
-        // Create database connection in memory
-        let db = Surreal::new::<Mem>(()).await?;
-
-        // Select a specific namespace / database
+    async fn get_db() -> surrealdb::Result<Surreal<Any>> {
+        let db = connect("mem://").await?;
         db.use_ns("test").use_db("test").await?;
-
         Ok(db)
     }
 
@@ -619,5 +615,62 @@ mod tests {
         assert!(matches!(edge_pattern_cd.direction, Direction::Left));
         assert_eq!(edge_pattern_cd.v2_alias_info.alias, Some("c".to_string()));
         assert!(!edge_pattern_cd.v2_alias_info.in_cache);
+    }
+
+    #[tokio::test]
+    async fn test_match_edges_returns_none() {
+        let db = get_db().await.unwrap();
+        let pattern_matcher = PatternMatcher::new("", db);
+
+        let aliases: HashMap<String, Value> = HashMap::new();
+        let mut initial_relations: BTreeMap<Thing, Vec<Thing>> = BTreeMap::new();
+        initial_relations.insert(
+            "user:1".to_string().parse().unwrap(),
+            vec!["movie:1".to_string().parse().unwrap()],
+        );
+
+        let timestamp = Value::from("2025-01-20T01:12:50.665Z");
+        let matched_index = 0;
+
+        let empty_matches = pattern_matcher
+            .match_edges(
+                aliases,
+                &initial_relations,
+                MatchType::PreUpdate(timestamp.clone()),
+                matched_index,
+            )
+            .await;
+
+        assert!(empty_matches.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_match_edges_pre_update() {
+        let db = get_db().await.unwrap();
+        let pattern_matcher = PatternMatcher::new("", db);
+
+        let mut aliases = HashMap::new();
+        aliases.insert("u".to_string(), Value::from("user:1"));
+        aliases.insert("m".to_string(), Value::from("movie:1"));
+
+        let mut initial_relations = BTreeMap::new();
+        initial_relations.insert(
+            "user:1".to_string().parse().unwrap(),
+            vec!["movie:1".to_string().parse().unwrap()],
+        );
+
+        let timestamp = Value::from("2025-01-20T01:12:50.665Z");
+        let matched_index = 0;
+
+        let pre_update_matches = pattern_matcher
+            .match_edges(
+                aliases.clone(),
+                &initial_relations,
+                MatchType::PreUpdate(timestamp.clone()),
+                matched_index,
+            )
+            .await;
+
+        assert!(pre_update_matches.is_some());
     }
 }
