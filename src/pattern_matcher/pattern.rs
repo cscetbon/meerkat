@@ -220,12 +220,19 @@ impl PatternMatcher {
 
     async fn match_edges(
         &self,
-        patterns: &Vec<EdgePattern>,
         aliases: HashMap<String, Value>,
         relations: &BTreeMap<Thing, Vec<Thing>>,
         update_type: MatchType,
         matched_index: usize,
     ) -> Option<BTreeMap<Thing, Vec<Thing>>> {
+        let patterns: Vec<EdgePattern> = self
+            .patterns
+            .iter()
+            .filter_map(|pattern| match pattern {
+                Pattern::Edge(edge_pattern) => Some(edge_pattern.clone()),
+            })
+            .collect();
+
         if patterns.is_empty() {
             return None;
         }
@@ -438,15 +445,6 @@ impl PatternMatcher {
             get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)
                 .expect("we should have a match");
 
-        let mut patterns = self.patterns.clone();
-        let edge_patterns: Vec<EdgePattern> = patterns
-            .iter()
-            .filter_map(|pattern| match pattern {
-                Pattern::Edge(edge_pattern) => Some(edge_pattern.clone()),
-                _ => None,
-            })
-            .collect();
-
         let Event::Edge {
             timestamp,
             r#in,
@@ -462,7 +460,6 @@ impl PatternMatcher {
         );
         let pre_update_matches = self
             .match_edges(
-                &edge_patterns,
                 aliases.clone(),
                 &initial_relations,
                 MatchType::PreUpdate(Value::from(timestamp.clone())),
@@ -471,7 +468,6 @@ impl PatternMatcher {
             .await;
         let post_update_matches = self
             .match_edges(
-                &edge_patterns,
                 aliases.clone(),
                 &initial_relations,
                 MatchType::PostUpdate(Value::from(timestamp.clone())),
