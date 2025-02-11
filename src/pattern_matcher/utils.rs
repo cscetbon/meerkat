@@ -11,7 +11,7 @@ use super::{
 };
 
 pub fn get_alias_value_from_cache<'a>(
-    aliases: &'a HashMap<String, Value>,
+    aliases: &'a HashMap<String, Thing>,
     alias: String,
 ) -> &'a Value {
     aliases.get(&alias).unwrap()
@@ -165,7 +165,7 @@ pub fn find_new_elements(
 pub fn get_matched_pattern_index_and_store_aliases(
     event: &Event,
     patterns: &[Pattern],
-    aliases: &mut HashMap<String, Value>,
+    aliases: &mut HashMap<String, Thing>,
 ) -> Option<usize> {
     match &event {
         Event::Edge { id, r#in, out, .. } => patterns.iter().position(|pattern| {

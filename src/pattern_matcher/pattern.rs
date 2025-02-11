@@ -220,13 +220,14 @@ impl PatternMatcher {
 
     async fn match_edges(
         &self,
-        aliases: HashMap<String, Value>,
+        aliases: HashMap<String, Thing>,
         relations: &BTreeMap<Thing, Vec<Thing>>,
         update_type: MatchType,
         matched_index: usize,
     ) -> Option<BTreeMap<Thing, Vec<Thing>>> {
-        let patterns: Vec<EdgePattern> = self
+        let mut patterns: Vec<EdgePattern> = self
             .patterns
+            .clone()
             .iter()
             .filter_map(|pattern| match pattern {
                 Pattern::Edge(edge_pattern) => Some(edge_pattern.clone()),
@@ -248,9 +249,7 @@ impl PatternMatcher {
             MatchType::PostUpdate(timestamp) => ("<=", timestamp),
         };
 
-        let mut patterns_to_process = patterns.clone();
-
-        let matched_pattern = patterns_to_process.swap_remove(matched_index);
+        let matched_pattern = patterns.swap_remove(matched_index);
 
         if cmp == "<" {
             let direction = matched_pattern.direction.to_string();
@@ -261,7 +260,9 @@ impl PatternMatcher {
                 matched_pattern.v2_table,
                 aliases.get(matched_pattern.v2_alias_info.alias.as_ref()?)?,
             );
+            dbg!(&query);
             let mut result = self.db.query(query).await.ok()?;
+            dbg!(&result);
             if !result.take::<Option<bool>>(0).ok()?.unwrap_or(false) {
                 return None;
             }
@@ -271,7 +272,7 @@ impl PatternMatcher {
 
         // TODO we need to add new relations and take into account that aliases are vectors now, so we'll need to loop over them
         loop {
-            if patterns_to_process.is_empty() {
+            if patterns.is_empty() {
                 break;
             }
             if no_more_work {
@@ -280,7 +281,7 @@ impl PatternMatcher {
             }
             no_more_work = true;
             // sort patterns based on known aliases. if an alias is known then we would at least have v1 set
-            patterns_to_process = Self::adjust_pattern_directions(&patterns_to_process, &aliases);
+            patterns = Self::adjust_pattern_directions(&patterns, &aliases);
             let mut remaining_patterns = Vec::new();
             let mut collected_aliases = HashMap::new();
 
@@ -289,7 +290,7 @@ impl PatternMatcher {
                 Vec<(EdgePattern, String)>,
             > = HashMap::new();
 
-            for edge_pattern in patterns_to_process.iter() {
+            for edge_pattern in patterns.iter() {
                 let new_pattern = edge_pattern.clone();
                 let direction = new_pattern.direction.to_string();
 
@@ -440,7 +441,7 @@ impl PatternMatcher {
         */
 
         // Step 1: Match the event against the patterns to find the initial match
-        let mut aliases: HashMap<String, Value> = HashMap::new();
+        let mut aliases: HashMap<String, Thing> = HashMap::new();
         let matched_index =
             get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)
                 .expect("we should have a match");
@@ -493,7 +494,7 @@ impl PatternMatcher {
 
     pub fn adjust_pattern_directions(
         patterns: &Vec<EdgePattern>,
-        aliases: &HashMap<String, Value>,
+        aliases: &HashMap<String, Thing>,
     ) -> Vec<EdgePattern> {
         let mut ordered_patterns = Vec::new();
 
@@ -532,6 +533,7 @@ impl PatternMatcher {
 mod tests {
     use super::*;
     use surrealdb::engine::any::connect;
+    use surrealdb::sql::Id;
     use surrealdb::Surreal;
 
     async fn get_db() -> surrealdb::Result<Surreal<Any>> {
@@ -595,8 +597,14 @@ mod tests {
         ];
 
         let mut aliases = HashMap::new();
-        aliases.insert("b".to_string(), Value::from("value_b"));
-        aliases.insert("d".to_string(), Value::from("value_d"));
+        aliases.insert(
+            "b".to_string(),
+            Value::Thing(Thing::from(("b", Id::Number(10)))),
+        );
+        aliases.insert(
+            "d".to_string(),
+            Value::Thing(Thing::from(("d", Id::Number(21)))),
+        );
 
         let ordered_patterns = PatternMatcher::adjust_pattern_directions(&patterns, &aliases);
 
@@ -622,7 +630,7 @@ mod tests {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new("", db);
 
-        let aliases: HashMap<String, Value> = HashMap::new();
+        let aliases: HashMap<String, Thing> = HashMap::new();
         let mut initial_relations: BTreeMap<Thing, Vec<Thing>> = BTreeMap::new();
         initial_relations.insert(
             "user:1".to_string().parse().unwrap(),
@@ -647,11 +655,29 @@ mod tests {
     #[tokio::test]
     async fn test_match_edges_pre_update() {
         let db = get_db().await.unwrap();
+        db.query("CREATE user:1, movie:1, person:10")
+            .query(r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: d"2025-01-20T01:12:50.000Z"}"#)
+            .query("RELATE person:10->acted_in->movie:1")
+            .query("RELATE movie:1<-directed<-person:10")
+            .await
+            .unwrap();
         let pattern_matcher = PatternMatcher::new("", db);
+        /* hardcoded pattern matcher for now
+
+            u:user->(has_rated where rating >= 4)->m:movie
+            m:movie<-acted_in<-p:person
+            p:person->directed->m
+        */
 
         let mut aliases = HashMap::new();
-        aliases.insert("u".to_string(), Value::from("user:1"));
-        aliases.insert("m".to_string(), Value::from("movie:1"));
+        aliases.insert(
+            "u".to_string(),
+            Value::Thing(Thing::from(("user", Id::Number(1)))),
+        );
+        aliases.insert(
+            "m".to_string(),
+            Value::Thing(Thing::from(("umovieser", Id::Number(1)))),
+        );
 
         let mut initial_relations = BTreeMap::new();
         initial_relations.insert(
