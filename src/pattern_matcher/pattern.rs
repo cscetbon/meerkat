@@ -273,7 +273,7 @@ impl PatternMatcher {
             }
             no_more_work = true;
             // sort patterns based on known aliases. if an alias is known then we would at least have v1 set
-            patterns_to_process = Self::order_patterns(&patterns_to_process, &aliases);
+            patterns_to_process = Self::adjust_pattern_directions(&patterns_to_process, &aliases);
             let mut remaining_patterns = Vec::new();
             let mut collected_aliases = HashMap::new();
 
@@ -495,7 +495,7 @@ impl PatternMatcher {
         return Some(calculate_full_paths(&new_matches, &source));
     }
 
-    pub fn order_patterns(
+    pub fn adjust_pattern_directions(
         patterns: &Vec<EdgePattern>,
         aliases: &HashMap<String, Value>,
     ) -> Vec<EdgePattern> {
