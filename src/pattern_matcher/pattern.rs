@@ -531,3 +531,97 @@ impl PatternMatcher {
         ordered_patterns
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use surrealdb::engine::local::{Db, Mem};
+    use surrealdb::Surreal;
+
+    async fn get_db() -> surrealdb::Result<Surreal<Db>> {
+        // Create database connection in memory
+        let db = Surreal::new::<Mem>(()).await?;
+
+        // Select a specific namespace / database
+        db.use_ns("test").use_db("test").await?;
+
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn test_with_reversed_direction() {
+        let mut edge_pattern = EdgePattern::new(
+            Some("a".to_string()),
+            "table1".to_string(),
+            "edge1".to_string(),
+            None,
+            Direction::Left,
+            Some("b".to_string()),
+            "table2".to_string(),
+        )
+        .unwrap();
+        edge_pattern.v2_alias_info.in_cache = true;
+        let reversed_edge_pattern = edge_pattern.with_reversed_direction();
+        assert!(reversed_edge_pattern.v1_alias_info.in_cache);
+        assert_eq!(
+            reversed_edge_pattern.v1_alias_info.alias,
+            Some("b".to_string())
+        );
+        assert_eq!(reversed_edge_pattern.v1_table, "table2".to_string());
+        assert!(matches!(reversed_edge_pattern.direction, Direction::Right));
+        assert_eq!(
+            reversed_edge_pattern.v2_alias_info.alias,
+            Some("a".to_string())
+        );
+        assert_eq!(reversed_edge_pattern.v2_table, "table1".to_string());
+        assert!(!reversed_edge_pattern.v2_alias_info.in_cache);
+    }
+
+    #[tokio::test]
+    async fn test_adjust_pattern_directions() {
+        let patterns = vec![
+            EdgePattern::new(
+                Some("a".to_string()),
+                "table1".to_string(),
+                "edge1".to_string(),
+                None,
+                Direction::Left,
+                Some("b".to_string()),
+                "table2".to_string(),
+            )
+            .unwrap(),
+            EdgePattern::new(
+                Some("c".to_string()),
+                "table3".to_string(),
+                "edge2".to_string(),
+                None,
+                Direction::Right,
+                Some("d".to_string()),
+                "table4".to_string(),
+            )
+            .unwrap(),
+        ];
+
+        let mut aliases = HashMap::new();
+        aliases.insert("b".to_string(), Value::from("value_b"));
+        aliases.insert("d".to_string(), Value::from("value_d"));
+
+        let ordered_patterns = PatternMatcher::adjust_pattern_directions(&patterns, &aliases);
+
+        let [edge_pattern_ab, edge_pattern_cd] = &ordered_patterns[..] else {
+            panic!("Expected exactly two patterns");
+        };
+
+        assert_eq!(edge_pattern_ab.v1_alias_info.alias, Some("b".to_string()));
+        assert!(edge_pattern_ab.v1_alias_info.in_cache);
+        assert!(matches!(edge_pattern_ab.direction, Direction::Right));
+        assert_eq!(edge_pattern_ab.v2_alias_info.alias, Some("a".to_string()));
+        assert!(!edge_pattern_ab.v2_alias_info.in_cache);
+
+        assert_eq!(edge_pattern_cd.v1_alias_info.alias, Some("d".to_string()));
+        assert!(edge_pattern_cd.v1_alias_info.in_cache);
+        assert!(matches!(edge_pattern_cd.direction, Direction::Left));
+        assert_eq!(edge_pattern_cd.v2_alias_info.alias, Some("c".to_string()));
+        assert!(!edge_pattern_cd.v2_alias_info.in_cache);
+    }
+}
