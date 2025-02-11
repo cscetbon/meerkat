@@ -522,7 +522,7 @@ impl PatternMatcher {
             if (v1_alias_is_none || !new_pattern.v1_alias_info.in_cache)
                 && new_pattern.v2_alias_info.in_cache
             {
-                new_pattern = edge_pattern.with_reversed_direction();
+                new_pattern = new_pattern.with_reversed_direction();
             }
 
             ordered_patterns.push(new_pattern);
