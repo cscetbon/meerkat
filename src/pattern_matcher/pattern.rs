@@ -220,7 +220,7 @@ impl PatternMatcher {
 
     async fn match_edges(
         &self,
-        aliases: HashMap<String, Thing>,
+        aliases: HashMap<String, Value>,
         relations: &BTreeMap<Thing, Vec<Thing>>,
         update_type: MatchType,
         matched_index: usize,
@@ -441,7 +441,7 @@ impl PatternMatcher {
         */
 
         // Step 1: Match the event against the patterns to find the initial match
-        let mut aliases: HashMap<String, Thing> = HashMap::new();
+        let mut aliases: HashMap<String, Value> = HashMap::new();
         let matched_index =
             get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)
                 .expect("we should have a match");
@@ -494,7 +494,7 @@ impl PatternMatcher {
 
     pub fn adjust_pattern_directions(
         patterns: &Vec<EdgePattern>,
-        aliases: &HashMap<String, Thing>,
+        aliases: &HashMap<String, Value>,
     ) -> Vec<EdgePattern> {
         let mut ordered_patterns = Vec::new();
 

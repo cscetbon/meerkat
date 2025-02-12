@@ -11,7 +11,7 @@ use super::{
 };
 
 pub fn get_alias_value_from_cache<'a>(
-    aliases: &'a HashMap<String, Thing>,
+    aliases: &'a HashMap<String, Value>,
     alias: String,
 ) -> &'a Value {
     aliases.get(&alias).unwrap()
@@ -165,7 +165,7 @@ pub fn find_new_elements(
 pub fn get_matched_pattern_index_and_store_aliases(
     event: &Event,
     patterns: &[Pattern],
-    aliases: &mut HashMap<String, Thing>,
+    aliases: &mut HashMap<String, Value>,
 ) -> Option<usize> {
     match &event {
         Event::Edge { id, r#in, out, .. } => patterns.iter().position(|pattern| {
@@ -173,9 +173,7 @@ pub fn get_matched_pattern_index_and_store_aliases(
             if id.to_string().contains(&edge_pattern.edge) {
                 match edge_pattern.direction {
                     Direction::Right => {
-                        if r#in == &Value::from(edge_pattern.v1_table.clone())
-                            && out == &Value::from(edge_pattern.v2_table.clone())
-                        {
+                        if r#in.tb == edge_pattern.v1_table && out.tb == edge_pattern.v2_table {
                             if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
                                 aliases.insert(v1_alias.clone(), r#in.clone().into());
                             }
@@ -186,16 +184,16 @@ pub fn get_matched_pattern_index_and_store_aliases(
                         }
                     }
                     Direction::Left => {
-                        if r#in == &Value::from(edge_pattern.v2_table.clone())
-                            && out == &Value::from(edge_pattern.v1_table.clone())
-                        {
-                            if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
-                                aliases.insert(v2_alias.clone(), r#in.clone().into());
+                        if r#in.tb == edge_pattern.v2_table && out.tb == edge_pattern.v1_table {
+                            {
+                                if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
+                                    aliases.insert(v2_alias.clone(), r#in.clone().into());
+                                }
+                                if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
+                                    aliases.insert(v1_alias.clone(), out.clone().into());
+                                }
+                                return true;
                             }
-                            if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
-                                aliases.insert(v1_alias.clone(), out.clone().into());
-                            }
-                            return true;
                         }
                     }
                 }
