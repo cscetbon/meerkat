@@ -1,12 +1,12 @@
 use serde::Deserialize;
-use surrealdb::sql::{Thing, Value};
+use surrealdb::RecordId;
 
 #[derive(Deserialize)]
 pub enum Event {
     Edge {
-        id: Value,
-        r#in: Thing,
-        out: Thing,
-        timestamp: Value,
+        id: RecordId,
+        r#in: RecordId,
+        out: RecordId,
+        timestamp: chrono::DateTime<chrono::Utc>,
     },
 }

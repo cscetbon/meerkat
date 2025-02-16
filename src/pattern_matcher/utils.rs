@@ -1,14 +1,38 @@
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use surrealdb::{
-    engine::any::Any,
-    sql::{Thing, Value},
-    Surreal,
-};
+use surrealdb::{engine::any::Any, RecordId, Surreal};
 
 use super::{
     event::Event,
     pattern::{Direction, EdgePattern, Pattern},
 };
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Hash)]
+pub enum Value {
+    Single(RecordId),
+    Multiple(Vec<RecordId>),
+}
+
+impl From<RecordId> for Value {
+    fn from(record_id: RecordId) -> Self {
+        Value::Single(record_id)
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Value::Single(s.parse().unwrap())
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Single(record_id) => write!(f, "{}", record_id),
+            Value::Multiple(_) => Err(std::fmt::Error),
+        }
+    }
+}
 
 pub fn get_alias_value_from_cache<'a>(
     aliases: &'a HashMap<String, Value>,
@@ -17,20 +41,22 @@ pub fn get_alias_value_from_cache<'a>(
     aliases.get(&alias).unwrap()
 }
 
-pub async fn is_valid(db: &Surreal<Any>, query: String) -> Option<bool> {
-    let mut result = db.query(query).await.ok()?;
+pub async fn is_valid(
+    query: surrealdb::method::Query<'_, surrealdb::engine::any::Any>,
+) -> Option<bool> {
+    let mut result = query.await.ok()?;
     Some(result.take::<Option<bool>>(0).ok()?.unwrap_or(false))
 }
 
 pub fn calculate_full_paths(
-    relations: &BTreeMap<Thing, Vec<Thing>>,
-    start_entry: &Thing,
-) -> Vec<HashMap<Thing, Thing>> {
+    relations: &BTreeMap<RecordId, Vec<RecordId>>,
+    start_entry: &RecordId,
+) -> Vec<HashMap<RecordId, RecordId>> {
     fn dfs(
-        node: &Thing,
-        relations: &BTreeMap<Thing, Vec<Thing>>,
-        current_path: &mut HashMap<Thing, Thing>,
-        all_paths: &mut Vec<HashMap<Thing, Thing>>,
+        node: &RecordId,
+        relations: &BTreeMap<RecordId, Vec<RecordId>>,
+        current_path: &mut HashMap<RecordId, RecordId>,
+        all_paths: &mut Vec<HashMap<RecordId, RecordId>>,
     ) {
         if let Some(children) = relations.get(node) {
             for child in children {
@@ -51,97 +77,10 @@ pub fn calculate_full_paths(
     all_paths
 }
 
-pub async fn collect_related_v2_items(
-    db: &Surreal<Any>,
-    v1_item: &Value,
-    v2_alias_info: &Option<String>,
-    v2_table: &String,
-    group: &Vec<(EdgePattern, String)>,
-    timestamp_condition: &str,
-    relations: &mut BTreeMap<Thing, Vec<Thing>>,
-    collected_aliases: &mut HashMap<Value, Value>,
-) -> Option<()> {
-    match v2_alias_info {
-        Some(v2_alias) => {
-            let queries: Vec<String> = group
-                .iter()
-                .map(|(pattern, direction)| {
-                    format!(
-                        "{}{direction}({} where {timestamp_condition}){direction}{}",
-                        v1_item, pattern.edge, v2_table
-                    )
-                })
-                .collect();
-
-            let mut results: Option<Vec<Value>> = None;
-            for query in queries {
-                let mut result = db.query(query).await.ok()?;
-                let v: Vec<Value> = result.take::<Vec<Value>>(0).ok()?;
-                results = match results {
-                    Some(existing_results) => Some(
-                        existing_results
-                            .into_iter()
-                            .filter(|item| v.contains(item))
-                            .collect(),
-                    ),
-                    None => Some(v),
-                };
-            }
-            let results = results.unwrap_or_default();
-            if results.is_empty() {
-                dbg!(format!(
-                    "(v1({v1_item}), v2({v2_alias})) can't find a match"
-                ));
-                return None;
-            }
-            // TODO: should we ensure we don't have duplicates ? I don't think so
-            relations
-                .entry(v1_item.clone().to_string().parse().unwrap())
-                .or_insert_with(Vec::new)
-                .extend(
-                    results
-                        .iter()
-                        .map(|v| v.clone().to_string().parse().unwrap()),
-                );
-
-            if let Value::Array(a) = collected_aliases
-                .entry(Value::from(v2_alias.clone()))
-                .or_insert_with(|| Value::from(Vec::<Value>::new()))
-            {
-                if !a.is_empty() {
-                    *a = a
-                        .iter()
-                        .cloned()
-                        .filter(|item| results.contains(item))
-                        .collect::<Vec<_>>()
-                        .into();
-                } else {
-                    let values = results.into_iter().collect::<Vec<_>>();
-                    a.extend(values);
-                }
-            }
-        }
-        None => {
-            for (pattern, direction) in group {
-                let query = format!(
-                    "{}{direction}({} where {timestamp_condition}){direction}{} != []",
-                    v1_item, pattern.edge, v2_table,
-                );
-
-                if !is_valid(db, query).await? {
-                    dbg!(format!("(v1{v1_item}, None) is not valid"));
-                    return None;
-                }
-            }
-        }
-    }
-    Some(())
-}
-
 pub fn find_new_elements(
-    old_map: &BTreeMap<Thing, Vec<Thing>>,
-    new_map: &BTreeMap<Thing, Vec<Thing>>,
-) -> BTreeMap<Thing, Vec<Thing>> {
+    old_map: &BTreeMap<RecordId, Vec<RecordId>>,
+    new_map: &BTreeMap<RecordId, Vec<RecordId>>,
+) -> BTreeMap<RecordId, Vec<RecordId>> {
     let mut new_elements = BTreeMap::new();
 
     for (key, new_vec) in new_map {
@@ -173,7 +112,9 @@ pub fn get_matched_pattern_index_and_store_aliases(
             if id.to_string().contains(&edge_pattern.edge) {
                 match edge_pattern.direction {
                     Direction::Right => {
-                        if r#in.tb == edge_pattern.v1_table && out.tb == edge_pattern.v2_table {
+                        if r#in.table() == edge_pattern.v1_table
+                            && out.table() == edge_pattern.v2_table
+                        {
                             if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
                                 aliases.insert(v1_alias.clone(), r#in.clone().into());
                             }
@@ -184,7 +125,9 @@ pub fn get_matched_pattern_index_and_store_aliases(
                         }
                     }
                     Direction::Left => {
-                        if r#in.tb == edge_pattern.v2_table && out.tb == edge_pattern.v1_table {
+                        if r#in.table() == edge_pattern.v2_table
+                            && out.table() == edge_pattern.v1_table
+                        {
                             {
                                 if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
                                     aliases.insert(v2_alias.clone(), r#in.clone().into());

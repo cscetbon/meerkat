@@ -1,14 +1,13 @@
-use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid};
-
 use super::event::Event;
 use super::utils::{
     calculate_full_paths, find_new_elements, get_matched_pattern_index_and_store_aliases,
 };
 use super::{action::ActionPattern, output::OutputMapping};
+use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid, Value};
 use log::{debug, warn};
 use std::collections::{BTreeMap, HashMap};
-use surrealdb::sql::{Thing, Value};
-use surrealdb::{engine::any::Any, Surreal};
+use std::fmt::format;
+use surrealdb::{engine::any::Any, RecordId, Surreal};
 
 #[derive(Debug, Clone)]
 pub enum Direction {
@@ -103,8 +102,8 @@ pub struct PatternMatcher {
 }
 
 enum MatchType {
-    PreUpdate(Value),
-    PostUpdate(Value),
+    PreUpdate(chrono::DateTime<chrono::Utc>),
+    PostUpdate(chrono::DateTime<chrono::Utc>),
 }
 
 impl PatternMatcher {
@@ -143,18 +142,18 @@ impl PatternMatcher {
         }));
         patterns.push(Pattern::Edge(EdgePattern {
             v1_alias_info: AliasInfo {
-                alias: Some("p".to_string()),
+                alias: Some("m".to_string()),
                 in_cache: false,
             },
-            v1_table: "person".to_string(),
+            v1_table: "movie".to_string(),
             edge: "acted_in".to_string(),
             conditions: None,
             direction: Direction::Left,
             v2_alias_info: AliasInfo {
-                alias: Some("m".to_string()),
+                alias: Some("p".to_string()),
                 in_cache: false,
             },
-            v2_table: "movie".to_string(),
+            v2_table: "person".to_string(),
         }));
         patterns.push(Pattern::Edge(EdgePattern {
             v1_alias_info: AliasInfo {
@@ -221,10 +220,10 @@ impl PatternMatcher {
     async fn match_edges(
         &self,
         aliases: HashMap<String, Value>,
-        relations: &BTreeMap<Thing, Vec<Thing>>,
+        relations: &BTreeMap<RecordId, Vec<RecordId>>,
         update_type: MatchType,
         matched_index: usize,
-    ) -> Option<BTreeMap<Thing, Vec<Thing>>> {
+    ) -> Option<BTreeMap<RecordId, Vec<RecordId>>> {
         let mut patterns: Vec<EdgePattern> = self
             .patterns
             .clone()
@@ -254,14 +253,19 @@ impl PatternMatcher {
         if cmp == "<" {
             let direction = matched_pattern.direction.to_string();
             let query = format!(
-                "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} contains {}",
+                r#"{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} contains {}"#,
                 aliases.get(matched_pattern.v1_alias_info.alias.as_ref()?)?,
                 matched_pattern.edge,
                 matched_pattern.v2_table,
                 aliases.get(matched_pattern.v2_alias_info.alias.as_ref()?)?,
             );
             dbg!(&query);
-            let mut result = self.db.query(query).await.ok()?;
+            let mut result = self
+                .db
+                .query(query)
+                .bind(("timestamp", timestamp))
+                .await
+                .ok()?;
             dbg!(&result);
             if !result.take::<Option<bool>>(0).ok()?.unwrap_or(false) {
                 return None;
@@ -306,12 +310,13 @@ impl PatternMatcher {
                         let v1 = get_alias_value_from_cache(&aliases, v1_alias.clone());
                         let v2 = get_alias_value_from_cache(&aliases, v2_alias.clone());
 
-                        let query = format!(
-                            "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} contains {}",
+                        let query_string = format!(
+                            "{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} contains {}",
                             v1, edge_pattern.edge, edge_pattern.v2_table, v2,
                         );
+                        let query = self.db.query(query_string).bind(("timestamp", timestamp));
 
-                        if !is_valid(&self.db, query).await? {
+                        if !is_valid(query).await? {
                             dbg!(format!("(v1({v1}), v2({v2})) is not valid"));
                             return None;
                         }
@@ -333,6 +338,7 @@ impl PatternMatcher {
                     continue;
                 }
             }
+            patterns = remaining_patterns;
             for (key, group) in grouped_patterns {
                 let (v1_alias, v2_alias_info, v2_table) = key;
                 let v1 = get_alias_value_from_cache(&aliases, v1_alias.clone());
@@ -343,16 +349,27 @@ impl PatternMatcher {
                             .iter()
                             .map(|(pattern, direction)| {
                                 format!(
-                                    "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{}",
+                                    r#"{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{}"#,
                                     v1, pattern.edge, v2_table
                                 )
                             })
                             .collect();
 
-                        let mut results: Option<Vec<Value>> = None;
-                        for query in queries {
-                            let mut result = self.db.query(query).await.ok()?;
-                            let v: Vec<Value> = result.take::<Vec<Value>>(0).ok()?;
+                        dbg!(&queries);
+
+                        let mut query_chain = self.db.query(&queries[0]);
+
+                        for query in &queries[1..] {
+                            query_chain = query_chain.query(query);
+                        }
+
+                        let mut result = query_chain.bind(("timestamp", timestamp)).await.ok()?;
+                        dbg!(&result);
+
+                        let mut results: Option<Vec<RecordId>> = None;
+                        for i in 0..result.num_statements() {
+                            let v: Vec<RecordId> = result.take(i).unwrap();
+                            dbg!(&v);
                             results = match results {
                                 Some(existing_results) => Some(
                                     existing_results
@@ -378,9 +395,9 @@ impl PatternMatcher {
                                     .map(|v| v.clone().to_string().parse().unwrap()),
                             );
 
-                        if let Value::Array(a) = collected_aliases
-                            .entry(Value::from(v2_alias.clone()))
-                            .or_insert_with(|| Value::from(Vec::<Value>::new()))
+                        if let Value::Multiple(a) = collected_aliases
+                            .entry(v2_alias.clone())
+                            .or_insert_with(|| Value::Multiple(Vec::<RecordId>::new()))
                         {
                             if !a.is_empty() {
                                 *a = a
@@ -397,12 +414,13 @@ impl PatternMatcher {
                     }
                     None => {
                         for (pattern, direction) in group {
-                            let query = format!(
-                                "{}{direction}({} where timestamp {cmp} {timestamp}){direction}{} != []",
+                            let query_string = format!(
+                                "{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} != []",
                                 v1, pattern.edge, v2_table,
                             );
+                            let query = self.db.query(query_string).bind(("timestamp", timestamp));
 
-                            if !is_valid(&self.db, query).await? {
+                            if !is_valid(query).await? {
                                 dbg!(format!("(v1{v1}, None) is not valid"));
                                 return None;
                             }
@@ -410,17 +428,13 @@ impl PatternMatcher {
                     }
                 }
             }
-            aliases.extend(
-                collected_aliases
-                    .clone()
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v)),
-            );
+            aliases.extend(collected_aliases.clone().into_iter());
+            dbg!(&aliases);
         }
         return Some(relations);
     }
 
-    pub async fn match_event(&self, event: &Event) -> Option<Vec<HashMap<Thing, Thing>>> {
+    pub async fn match_event(&self, event: &Event) -> Option<Vec<HashMap<RecordId, RecordId>>> {
         // Events are received by live query or other process
 
         /*
@@ -454,7 +468,7 @@ impl PatternMatcher {
         } = event;
 
         let mut initial_relations = BTreeMap::new();
-        let source: Thing = r#in.clone().to_string().parse().unwrap();
+        let source: RecordId = r#in.clone().to_string().parse().unwrap();
         initial_relations.insert(
             source.clone(),
             vec![out.clone().to_string().parse().unwrap()],
@@ -463,7 +477,7 @@ impl PatternMatcher {
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
-                MatchType::PreUpdate(Value::from(timestamp.clone())),
+                MatchType::PreUpdate(timestamp.clone()),
                 matched_index,
             )
             .await;
@@ -471,7 +485,7 @@ impl PatternMatcher {
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
-                MatchType::PostUpdate(Value::from(timestamp.clone())),
+                MatchType::PostUpdate(timestamp.clone()),
                 matched_index,
             )
             .await;
@@ -533,7 +547,6 @@ impl PatternMatcher {
 mod tests {
     use super::*;
     use surrealdb::engine::any::connect;
-    use surrealdb::sql::Id;
     use surrealdb::Surreal;
 
     async fn get_db() -> surrealdb::Result<Surreal<Any>> {
@@ -596,15 +609,9 @@ mod tests {
             .unwrap(),
         ];
 
-        let mut aliases = HashMap::new();
-        aliases.insert(
-            "b".to_string(),
-            Value::Thing(Thing::from(("b", Id::Number(10)))),
-        );
-        aliases.insert(
-            "d".to_string(),
-            Value::Thing(Thing::from(("d", Id::Number(21)))),
-        );
+        let mut aliases = HashMap::<String, Value>::new();
+        aliases.insert("b".to_string(), Value::from(RecordId::from(("b", 10))));
+        aliases.insert("d".to_string(), Value::from(RecordId::from(("d", 21))));
 
         let ordered_patterns = PatternMatcher::adjust_pattern_directions(&patterns, &aliases);
 
@@ -630,14 +637,16 @@ mod tests {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new("", db);
 
-        let aliases: HashMap<String, Thing> = HashMap::new();
-        let mut initial_relations: BTreeMap<Thing, Vec<Thing>> = BTreeMap::new();
+        let aliases: HashMap<String, Value> = HashMap::new();
+        let mut initial_relations: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
         initial_relations.insert(
             "user:1".to_string().parse().unwrap(),
             vec!["movie:1".to_string().parse().unwrap()],
         );
 
-        let timestamp = Value::from("2025-01-20T01:12:50.665Z");
+        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.665Z"
+            .parse()
+            .expect("Invalid datetime format");
         let matched_index = 0;
 
         let empty_matches = pattern_matcher
@@ -661,23 +670,16 @@ mod tests {
             .query("RELATE movie:1<-directed<-person:10")
             .await
             .unwrap();
-        let pattern_matcher = PatternMatcher::new("", db);
         /* hardcoded pattern matcher for now
-
             u:user->(has_rated where rating >= 4)->m:movie
             m:movie<-acted_in<-p:person
             p:person->directed->m
         */
+        let pattern_matcher = PatternMatcher::new("", db);
 
         let mut aliases = HashMap::new();
-        aliases.insert(
-            "u".to_string(),
-            Value::Thing(Thing::from(("user", Id::Number(1)))),
-        );
-        aliases.insert(
-            "m".to_string(),
-            Value::Thing(Thing::from(("umovieser", Id::Number(1)))),
-        );
+        aliases.insert("u".to_string(), Value::Single(RecordId::from(("user", 1))));
+        aliases.insert("m".to_string(), Value::Single(RecordId::from(("movie", 1))));
 
         let mut initial_relations = BTreeMap::new();
         initial_relations.insert(
@@ -685,7 +687,9 @@ mod tests {
             vec!["movie:1".to_string().parse().unwrap()],
         );
 
-        let timestamp = Value::from("2025-01-20T01:12:50.665Z");
+        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.665Z"
+            .parse()
+            .expect("Invalid datetime format");
         let matched_index = 0;
 
         let pre_update_matches = pattern_matcher
