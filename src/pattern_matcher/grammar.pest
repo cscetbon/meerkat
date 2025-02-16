@@ -1,0 +1,11 @@
+WHITESPACE = _{ " " | "\t" }
+PLUS = { "+" }
+any_content = { (!NEWLINE ~ ANY)+ }
+
+input = { NEWLINE* ~ "/" ~ NEWLINE ~ pattern_lines ~ action_lines ~ "/" ~ NEWLINE? ~ "->" ~ output_line ~ NEWLINE?}
+
+pattern_lines = { (pattern_line ~ NEWLINE)+ }
+pattern_line = { !PLUS ~ any_content }
+action_lines = { (action_line ~ NEWLINE)* }
+action_line = { PLUS ~ any_content }
+output_line = { any_content }

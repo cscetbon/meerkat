@@ -1,4 +1,6 @@
 use crate::prelude::*;
+#[macro_use]
+extern crate pest_derive;
 use async_broadcast;
 use dirs;
 use itertools::Itertools;

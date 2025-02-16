@@ -1,5 +1,6 @@
 mod action;
 mod event;
+mod matcher;
 mod output;
 mod pattern;
 mod utils;
