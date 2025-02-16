@@ -6,7 +6,6 @@ use super::{action::ActionPattern, output::OutputMapping};
 use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid, Value};
 use log::{debug, warn};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::format;
 use surrealdb::{engine::any::Any, RecordId, Surreal};
 
 #[derive(Debug, Clone)]
