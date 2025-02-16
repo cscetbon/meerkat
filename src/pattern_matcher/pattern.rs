@@ -690,7 +690,6 @@ mod tests {
             .parse()
             .expect("Invalid datetime format");
         let matched_index = 0;
-
         let pre_update_matches = pattern_matcher
             .match_edges(
                 aliases.clone(),
@@ -699,7 +698,82 @@ mod tests {
                 matched_index,
             )
             .await;
+        assert_eq!(
+            pre_update_matches,
+            Some(
+                [
+                    (
+                        RecordId::from(("movie", 1)),
+                        vec![RecordId::from(("person", 10))]
+                    ),
+                    (
+                        RecordId::from(("user", 1)),
+                        vec![RecordId::from(("movie", 1))]
+                    )
+                ]
+                .iter()
+                .cloned()
+                .collect()
+            )
+        );
+    }
 
-        assert!(pre_update_matches.is_some());
+    #[tokio::test]
+    async fn test_match_edges_post_update() {
+        println!("HERE ");
+        let db = get_db().await.unwrap();
+        db.query("CREATE user:1, movie:1, person:10")
+            .query(r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: d"2025-01-20T01:12:50.000Z"}"#)
+            .query("RELATE person:10->acted_in->movie:1")
+            .query("RELATE movie:1<-directed<-person:10")
+            .await
+            .unwrap();
+        /* hardcoded pattern matcher for now
+            u:user->(has_rated where rating >= 4)->m:movie
+            m:movie<-acted_in<-p:person
+            p:person->directed->m
+        */
+        let pattern_matcher = PatternMatcher::new("", db);
+
+        let mut aliases = HashMap::new();
+        aliases.insert("u".to_string(), Value::Single(RecordId::from(("user", 1))));
+        aliases.insert("m".to_string(), Value::Single(RecordId::from(("movie", 1))));
+
+        let mut initial_relations = BTreeMap::new();
+        initial_relations.insert(
+            "user:1".to_string().parse().unwrap(),
+            vec!["movie:1".to_string().parse().unwrap()],
+        );
+
+        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z"
+            .parse()
+            .expect("Invalid datetime format");
+        let matched_index = 0;
+        let post_update_matches = pattern_matcher
+            .match_edges(
+                aliases.clone(),
+                &initial_relations,
+                MatchType::PostUpdate(timestamp.clone()),
+                matched_index,
+            )
+            .await;
+        assert_eq!(
+            post_update_matches,
+            Some(
+                [
+                    (
+                        RecordId::from(("movie", 1)),
+                        vec![RecordId::from(("person", 10))]
+                    ),
+                    (
+                        RecordId::from(("user", 1)),
+                        vec![RecordId::from(("movie", 1))]
+                    )
+                ]
+                .iter()
+                .cloned()
+                .collect()
+            )
+        );
     }
 }
