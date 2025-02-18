@@ -1,14 +1,12 @@
-WHITESPACE  = _{ " " | "\t" }
-PLUS        =  { "+" }
-any_content =  { (!NEWLINE ~ ANY)+ }
+WHITESPACE = _{ " " | "\t" }
 
-input = { NEWLINE* ~ matcher ~ NEWLINE? ~ "->" ~ output }
+input = { NEWLINE* ~ _match_block ~ NEWLINE? ~ "->" ~ NEWLINE? ~ output ~ NEWLINE? }
 
-matcher = _{ "/" ~ NEWLINE* ~ pattern_lines ~ action_lines ~ "/" }
-output  = _{ NEWLINE? ~ output_line ~ NEWLINE? }
+_match_block = _{ "/" ~ NEWLINE* ~ patterns ~ actions ~ "/" }
 
-pattern_lines = { (pattern_line ~ NEWLINE)+ }
-pattern_line  = { !PLUS ~ any_content }
-action_lines  = { (action_line ~ NEWLINE)* }
-action_line   = { PLUS ~ any_content }
-output_line   = { any_content }
+patterns = { (pattern ~ NEWLINE)+ }
+content  = { (!NEWLINE ~ ANY)+ }
+pattern  = { !"+" ~ content }
+actions  = { (action ~ NEWLINE)* }
+action   = { "+" ~ content }
+output   = { content }
