@@ -1,4 +1,5 @@
 use crate::graph::utils::remove_sub_objects;
+use crate::utils::get_relations;
 use lazy_static::lazy_static;
 use log::debug;
 use regex::Regex;
@@ -9,7 +10,6 @@ use vrl::{
 };
 
 lazy_static! {
-    static ref RE_EDGE: Regex = Regex::new(r"((?:@\w+|@|\w+)|(?:->|<-))").unwrap();
     static ref RE_PARTS_REGEX: Regex = Regex::new(r"(@\w+|@|\w+)").unwrap();
 }
 
@@ -39,39 +39,7 @@ struct EdgeProcessor;
 
 impl EdgeProcessor {
     fn get_edges(input: String) -> Result<Vec<String>, String> {
-        let parts: Vec<String> = RE_EDGE
-            .captures_iter(&input)
-            .map(|c| c.get(0).unwrap().as_str().to_string())
-            .collect();
-
-        if parts.len() % 4 != 1 {
-            return Err(format!(
-                "Invalid number of elements in the input string {input}"
-            ));
-        }
-        for i in (1..parts.len()).step_by(4) {
-            if parts[i] != parts[i + 2] {
-                return Err(format!(
-                    "Mixed direction of edges in the input string {input}"
-                ));
-            }
-        }
-        let mut edges = Vec::new();
-        let mut i = 0;
-
-        while i + 4 < parts.len() {
-            edges.push(format!(
-                "{}{}{}{}{}",
-                parts[i],
-                parts[i + 1],
-                parts[i + 2],
-                parts[i + 3],
-                parts[i + 4]
-            ));
-            i += 4;
-        }
-
-        Ok(edges)
+        get_relations(input, Regex::new(r"((?:@\w+|@|\w+)|(?:->|<-))").unwrap())
     }
 
     fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {
