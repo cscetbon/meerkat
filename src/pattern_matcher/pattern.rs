@@ -1,14 +1,19 @@
 use super::event::Event;
+use super::matcher::Rule;
 use super::utils::{
     calculate_full_paths, find_new_elements, get_matched_pattern_index_and_store_aliases,
 };
 use super::{action::ActionPattern, output::OutputMapping};
+use crate::pattern_matcher::matcher;
 use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid, Value};
 use log::{debug, warn};
+use pcre2::bytes::Regex;
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::fmt;
 use surrealdb::{engine::any::Any, RecordId, Surreal};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Direction {
     Left,
     Right,
@@ -23,13 +28,13 @@ impl ToString for Direction {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AliasInfo {
     pub alias: Option<String>,
     pub in_cache: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EdgePattern {
     pub v1_alias_info: AliasInfo,
     pub v1_table: String,
@@ -88,7 +93,7 @@ impl EdgePattern {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Pattern {
     Edge(EdgePattern),
 }

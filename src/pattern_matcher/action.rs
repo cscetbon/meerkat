@@ -1,6 +1,6 @@
 use super::pattern::Direction;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActionPattern {
     pub from_alias: String,
     pub edge: String,
