@@ -28,6 +28,16 @@ impl ToString for Direction {
     }
 }
 
+impl From<String> for Direction {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "<-" => Direction::Left,
+            "->" => Direction::Right,
+            _ => panic!("Invalid direction"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AliasInfo {
     pub alias: Option<String>,
