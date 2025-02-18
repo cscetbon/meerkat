@@ -34,9 +34,9 @@ fn handle_input(pair: Pair<Rule>) -> (Vec<String>, Vec<String>, Vec<String>) {
 
     for inner_pair in pair.into_inner() {
         match inner_pair.as_rule() {
-            Rule::pattern_lines => patterns.extend(handle_lines(inner_pair, Rule::pattern_line)),
-            Rule::action_lines => actions.extend(handle_lines(inner_pair, Rule::action_line)),
-            Rule::output_line => outputs.push(inner_pair.as_str().to_string()),
+            Rule::patterns => patterns.extend(handle_lines(inner_pair, Rule::pattern)),
+            Rule::actions => actions.extend(handle_lines(inner_pair, Rule::action)),
+            Rule::output => outputs.push(inner_pair.as_str().to_string()),
             _ => unreachable!(),
         }
     }
@@ -77,7 +77,7 @@ mod tests {
         );
         assert_eq!(
             actions,
-            ["+ p->acted_and_directed->m", "+ p->acted_and_directed->m"]
+            ["p->acted_and_directed->m", "p->acted_and_directed->m"]
         );
         assert_eq!(
             outputs,
