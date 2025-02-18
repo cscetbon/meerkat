@@ -109,116 +109,155 @@ enum MatchType {
     PreUpdate(chrono::DateTime<chrono::Utc>),
     PostUpdate(chrono::DateTime<chrono::Utc>),
 }
+#[derive(Debug)]
+pub enum PatternMatcherError {
+    RegexError(regex::Error),
+    ParseError(String),
+}
+
+impl fmt::Display for PatternMatcherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PatternMatcherError::RegexError(e) => write!(f, "Regex error: {}", e),
+            PatternMatcherError::ParseError(e) => write!(f, "Parse error: {}", e),
+        }
+    }
+}
+
+impl Error for PatternMatcherError {}
+
+impl From<regex::Error> for PatternMatcherError {
+    fn from(err: regex::Error) -> PatternMatcherError {
+        PatternMatcherError::RegexError(err)
+    }
+}
+
+fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> {
+    captures
+        .name(name)
+        .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
+}
 
 impl PatternMatcher {
-    fn new(input: &str, db: Surreal<Any>) -> Self {
+    fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
         println!("input: {}", input);
-        let mut patterns: Vec<Pattern> = Vec::new();
-        let mut actions: Vec<ActionPattern> = Vec::new();
+        let (pattern_strs, action_strs, output_strs) = matcher::parse(input)?;
+
+        dbg!(&pattern_strs);
+        dbg!(&action_strs);
+        dbg!(&output_strs);
+
+        let mut patterns = Vec::new();
+        let mut actions = Vec::new();
         let mut outputs: Vec<OutputMapping> = Vec::new();
 
-        /*
-            No parsing for now
-            if from/to doesn't use format alias:table we check if its value is a known alias otherwise it's a table
-            edges don't use aliases
-        */
-        /*
-            u:user->(has_rated where rating >= 4)->m:movie
-            m:movie<-acted_in<-p:person
-            p:person->directed->m
-        */
+        let edge_pattern_regex = Regex::new(
+            r#"(?x)
+               (?:(?P<v1_alias>\w+):)?
+               (?P<v1_table>\w+)
+               (?P<direction1><-|->)
+               (?P<edge>[^><]+)
+               (?P<direction2><-|->)
+               (?P<v2_alias>\w+)
+               (?::(?P<v2_table>\w+))?"#,
+        )?;
 
-        // TODO if creating an EdgePattern fails we must return the error and the pattern source code
-        patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias_info: AliasInfo {
-                alias: Some("u".to_string()),
-                in_cache: false,
-            },
-            v1_table: "user".to_string(),
-            edge: "has_rated".to_string(),
-            conditions: Some("where rating >= 4".to_string()),
-            direction: Direction::Right,
-            v2_alias_info: AliasInfo {
-                alias: Some("m".to_string()),
-                in_cache: false,
-            },
-            v2_table: "movie".to_string(),
-        }));
-        patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias_info: AliasInfo {
-                alias: Some("m".to_string()),
-                in_cache: false,
-            },
-            v1_table: "movie".to_string(),
-            edge: "acted_in".to_string(),
-            conditions: None,
-            direction: Direction::Left,
-            v2_alias_info: AliasInfo {
-                alias: Some("p".to_string()),
-                in_cache: false,
-            },
-            v2_table: "person".to_string(),
-        }));
-        patterns.push(Pattern::Edge(EdgePattern {
-            v1_alias_info: AliasInfo {
-                alias: Some("p".to_string()),
-                in_cache: false,
-            },
-            v1_table: "person".to_string(),
-            edge: "directed".to_string(),
-            conditions: None,
-            direction: Direction::Right,
-            v2_alias_info: AliasInfo {
-                alias: Some("m".to_string()),
-                in_cache: false,
-            },
-            //TODO:  if not set it is automatically figured out during setup
-            v2_table: "movie".to_string(),
-        }));
+        for pattern_str in pattern_strs {
+            dbg!(&pattern_str);
 
-        // actions start with a + and only use aliases
-        /*
-            + p->acted_and_directed->m
-            + m->highly_rated_by->u
-        */
-        actions.push(ActionPattern {
-            from_alias: "p".to_string(),
-            edge: "acted_and_directed".to_string(),
-            direction: Direction::Right,
-            to_alias: "m".to_string(),
-        });
-        actions.push(ActionPattern {
-            from_alias: "m".to_string(),
-            edge: "highly_rated_by".to_string(),
-            direction: Direction::Right,
-            to_alias: "u".to_string(),
-        });
+            if let Some(captures) = edge_pattern_regex.captures(pattern_str.as_bytes())? {
+                dbg!(&captures);
 
-        // Aliases are IDs and we group outputs by their ID
-        /*
-            -> m as movieId, m.title as movie, p as personId, p.name as actor
-        */
-        outputs.push(OutputMapping {
-            alias: "m".to_string(),
-            fields: vec![
-                ("id".to_string(), "movieId".to_string()),
-                ("title".to_string(), "movie".to_string()),
-            ],
-        });
-        outputs.push(OutputMapping {
-            alias: "p".to_string(),
-            fields: vec![
-                ("id".to_string(), "personId".to_string()),
-                ("name".to_string(), "actor".to_string()),
-            ],
-        });
+                let v1_alias = get_capture(&captures, "v1_alias");
+                let v1_table = get_capture(&captures, "v1_table").unwrap();
+                let edge = get_capture(&captures, "edge").unwrap();
+                let direction = match get_capture(&captures, "direction1").unwrap().as_str() {
+                    "->" => Direction::Right,
+                    _ => Direction::Left,
+                };
+                let v2_alias = get_capture(&captures, "v2_alias");
+                let v2_table = get_capture(&captures, "v2_table").unwrap();
+                let conditions = None; // Assuming no conditions for now
 
-        PatternMatcher {
+                patterns.push(Pattern::Edge(EdgePattern {
+                    v1_alias_info: AliasInfo {
+                        alias: v1_alias,
+                        in_cache: false,
+                    },
+                    v1_table,
+                    edge,
+                    conditions,
+                    direction,
+                    v2_alias_info: AliasInfo {
+                        alias: v2_alias,
+                        in_cache: false,
+                    },
+                    v2_table,
+                }));
+            }
+        }
+
+        // p->acted_and_directed->m
+        let action_regex = Regex::new(
+            r#"(?x)
+               (?P<from_alias>\w+)
+               (?P<direction><-|->)
+               (?P<edge>[^><]+)
+               \k<direction>
+               (?P<to_alias>\w+)"#,
+        )?;
+
+        for action_str in action_strs {
+            if let Some(captures) = action_regex.captures(action_str.as_bytes())? {
+                dbg!(&captures);
+                actions.push(ActionPattern {
+                    from_alias: get_capture(&captures, "from_alias").unwrap(),
+                    edge: get_capture(&captures, "edge").unwrap(),
+                    direction: Direction::from(get_capture(&captures, "direction").unwrap()),
+                    to_alias: get_capture(&captures, "to_alias").unwrap(),
+                });
+            }
+        }
+
+        if output_strs.len() > 1 {
+            return Err(Box::new(PatternMatcherError::ParseError(
+                "Only one output line is allowed".to_string(),
+            )));
+        } else if output_strs.is_empty() {
+            //TODO we return all captured aliases in this case
+            return Err(Box::new(PatternMatcherError::ParseError(
+                "At least one output line is required".to_string(),
+            )));
+        } else {
+            let output_str = &output_strs[0];
+            // m as movieId, m.title as movie, p as personId, p.name as actor
+            let output_regex =
+                Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
+
+            for captures in output_regex.captures_iter(output_str.as_bytes()) {
+                let captures = captures.unwrap();
+                dbg!(&captures);
+                let alias = get_capture(&captures, "alias").unwrap();
+                let field = get_capture(&captures, "field").unwrap_or_else(|| "id".to_string());
+                let rename = get_capture(&captures, "rename").unwrap_or_else(|| field.clone());
+
+                if let Some(output_mapping) = outputs.iter_mut().find(|o| o.alias == alias) {
+                    output_mapping.fields.push((field, rename));
+                } else {
+                    outputs.push(OutputMapping {
+                        alias,
+                        fields: vec![(field, rename)],
+                    });
+                }
+            }
+        }
+
+        Ok(PatternMatcher {
             patterns,
             actions,
             outputs,
             db,
-        }
+        })
     }
 
     async fn match_edges(
@@ -361,13 +400,13 @@ impl PatternMatcher {
 
                         dbg!(&queries);
 
-                        let mut query_chain = self.db.query(&queries[0]);
+                        let mut result = self
+                            .db
+                            .query(queries.join(";"))
+                            .bind(("timestamp", timestamp))
+                            .await
+                            .ok()?;
 
-                        for query in &queries[1..] {
-                            query_chain = query_chain.query(query);
-                        }
-
-                        let mut result = query_chain.bind(("timestamp", timestamp)).await.ok()?;
                         dbg!(&result);
 
                         let mut results: Option<Vec<RecordId>> = None;
@@ -636,6 +675,71 @@ mod tests {
         assert!(!edge_pattern_cd.v2_alias_info.in_cache);
     }
 
+    impl PatternMatcher {
+        pub fn get_fields(&self) -> (&Vec<Pattern>, &Vec<ActionPattern>, &Vec<OutputMapping>) {
+            (&self.patterns, &self.actions, &self.outputs)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_pattern_matcher() {
+        let db = get_db().await.unwrap();
+        let pattern_matcher = PatternMatcher::new(
+            r#"
+                /
+                    u:user->has_rated->m:movie
+                    + p->acted_and_directed->m
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
+            db,
+        )
+        .expect("Pattern matcher should be created");
+        let (patterns, actions, outputs) = pattern_matcher.get_fields();
+        assert_eq!(
+            patterns,
+            &vec![Pattern::Edge(
+                EdgePattern::new(
+                    Some("u".to_string()),
+                    "user".to_string(),
+                    "has_rated".to_string(),
+                    None,
+                    Direction::Right,
+                    Some("m".to_string()),
+                    "movie".to_string(),
+                )
+                .expect("Failed to create EdgePattern")
+            )]
+        );
+        assert_eq!(
+            actions,
+            &vec![ActionPattern {
+                from_alias: "p".to_string(),
+                edge: "acted_and_directed".to_string(),
+                direction: Direction::Right,
+                to_alias: "m".to_string(),
+            }]
+        );
+        assert_eq!(
+            outputs,
+            &vec![
+                OutputMapping {
+                    alias: "m".to_string(),
+                    fields: vec![
+                        ("id".to_string(), "movieId".to_string()),
+                        ("title".to_string(), "movie".to_string())
+                    ],
+                },
+                OutputMapping {
+                    alias: "p".to_string(),
+                    fields: vec![
+                        ("id".to_string(), "personId".to_string()),
+                        ("name".to_string(), "actor".to_string())
+                    ],
+                }
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_match_edges_returns_none() {
         let db = get_db().await.unwrap();
@@ -654,6 +758,7 @@ mod tests {
         let matched_index = 0;
 
         let empty_matches = pattern_matcher
+            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases,
                 &initial_relations,
@@ -674,11 +779,6 @@ mod tests {
             .query("RELATE movie:1<-directed<-person:10")
             .await
             .unwrap();
-        /* hardcoded pattern matcher for now
-            u:user->(has_rated where rating >= 4)->m:movie
-            m:movie<-acted_in<-p:person
-            p:person->directed->m
-        */
         let pattern_matcher = PatternMatcher::new("", db);
 
         let mut aliases = HashMap::new();
@@ -696,6 +796,7 @@ mod tests {
             .expect("Invalid datetime format");
         let matched_index = 0;
         let pre_update_matches = pattern_matcher
+            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
@@ -733,11 +834,6 @@ mod tests {
             .query("RELATE movie:1<-directed<-person:10")
             .await
             .unwrap();
-        /* hardcoded pattern matcher for now
-            u:user->(has_rated where rating >= 4)->m:movie
-            m:movie<-acted_in<-p:person
-            p:person->directed->m
-        */
         let pattern_matcher = PatternMatcher::new("", db);
 
         let mut aliases = HashMap::new();
@@ -755,6 +851,7 @@ mod tests {
             .expect("Invalid datetime format");
         let matched_index = 0;
         let post_update_matches = pattern_matcher
+            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases.clone(),
                 &initial_relations,

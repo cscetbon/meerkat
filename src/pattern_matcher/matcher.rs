@@ -5,26 +5,26 @@ use pest::Parser;
 #[grammar = "pattern_matcher/grammar.pest"]
 struct MyParser;
 
-pub fn parse(input: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let parse_result = MyParser::parse(Rule::input, input);
-    match parse_result {
-        Ok(pairs) => pairs
-            .into_iter()
-            .filter_map(|pair| match pair.as_rule() {
-                Rule::input => Some(handle_input(pair)),
-                _ => None,
-            })
-            .fold(
-                (Vec::new(), Vec::new(), Vec::new()),
-                |(mut patterns, mut actions, mut outputs), (p, a, o)| {
-                    patterns.extend(p);
-                    actions.extend(a);
-                    outputs.extend(o);
-                    (patterns, actions, outputs)
-                },
-            ),
-        Err(e) => panic!("Error: {}", e),
-    }
+pub fn parse(
+    input: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), pest::error::Error<Rule>> {
+    let pairs = MyParser::parse(Rule::input, input)?;
+    let result = pairs
+        .into_iter()
+        .filter_map(|pair| match pair.as_rule() {
+            Rule::input => Some(handle_input(pair)),
+            _ => None,
+        })
+        .fold(
+            (Vec::new(), Vec::new(), Vec::new()),
+            |(mut patterns, mut actions, mut outputs), (p, a, o)| {
+                patterns.extend(p);
+                actions.extend(a);
+                outputs.extend(o);
+                (patterns, actions, outputs)
+            },
+        );
+    Ok(result)
 }
 
 fn handle_input(pair: Pair<Rule>) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -66,7 +66,7 @@ mod tests {
         / -> m as movieId, m.title as movie, p as personId, p.name as actor
         "#;
 
-        let (patterns, actions, outputs) = parse(input);
+        let (patterns, actions, outputs) = parse(input).expect("Failed to parse input");
 
         assert_eq!(
             patterns,
