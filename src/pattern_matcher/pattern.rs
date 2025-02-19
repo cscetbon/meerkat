@@ -6,6 +6,7 @@ use super::utils::{
 use super::{action::ActionPattern, output::OutputMapping};
 use crate::pattern_matcher::matcher;
 use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid, Value};
+use crate::utils::get_relations;
 use log::{debug, warn};
 use pcre2::bytes::Regex;
 use std::collections::{BTreeMap, HashMap};
@@ -161,6 +162,17 @@ impl PatternMatcher {
         let mut actions = Vec::new();
         let mut outputs: Vec<OutputMapping> = Vec::new();
 
+        let edge_regex = regex::Regex::new(r#"(?:(?:(\w+):)?\w+)|(?:<-|->)"#)?;
+
+        let mut relations_in_pattern_strs = Vec::new();
+        for pattern_str in pattern_strs.iter() {
+            relations_in_pattern_strs
+                .extend(get_relations(pattern_str.clone(), edge_regex.clone())?);
+        }
+        let pattern_strs = relations_in_pattern_strs;
+
+        dbg!(&pattern_strs);
+
         let edge_pattern_regex = Regex::new(
             r#"(?x)
                (?:(?P<v1_alias>\w+):)?
@@ -168,8 +180,8 @@ impl PatternMatcher {
                (?P<direction1><-|->)
                (?P<edge>[^><]+)
                (?P<direction2><-|->)
-               (?P<v2_alias>\w+)
-               (?::(?P<v2_table>\w+))?"#,
+               (?:(?P<v2_alias>\w+):)?
+               (?P<v2_table>\w+)"#,
         )?;
 
         for pattern_str in pattern_strs {
@@ -697,7 +709,7 @@ mod tests {
         let pattern_matcher = PatternMatcher::new(
             r#"
                 /
-                    u:user->has_rated->m:movie
+                    u:user->has_rated->m:movie<-was_awarded<-award
                     + p->acted_and_directed->m
                 / -> m as movieId, m.title as movie, p as personId, p.name as actor
             "#,
@@ -707,18 +719,32 @@ mod tests {
         let (patterns, actions, outputs) = pattern_matcher.get_fields();
         assert_eq!(
             patterns,
-            &vec![Pattern::Edge(
-                EdgePattern::new(
-                    Some("u".to_string()),
-                    "user".to_string(),
-                    "has_rated".to_string(),
-                    None,
-                    Direction::Right,
-                    Some("m".to_string()),
-                    "movie".to_string(),
+            &vec![
+                Pattern::Edge(
+                    EdgePattern::new(
+                        Some("u".to_string()),
+                        "user".to_string(),
+                        "has_rated".to_string(),
+                        None,
+                        Direction::Right,
+                        Some("m".to_string()),
+                        "movie".to_string(),
+                    )
+                    .expect("Failed to create EdgePattern")
+                ),
+                Pattern::Edge(
+                    EdgePattern::new(
+                        Some("m".to_string()),
+                        "movie".to_string(),
+                        "was_awarded".to_string(),
+                        None,
+                        Direction::Left,
+                        None,
+                        "award".to_string(),
+                    )
+                    .expect("Failed to create EdgePattern")
                 )
-                .expect("Failed to create EdgePattern")
-            )]
+            ]
         );
         assert_eq!(
             actions,
