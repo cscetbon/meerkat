@@ -131,7 +131,7 @@ impl EdgeProcessor {
         let target = ctx.target_mut();
         let meerkat_path =
             OwnedTargetPath::event("._meerkat_.edges".parse::<OwnedValuePath>().unwrap());
-        if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
+        if let Some(Value::Array(arr)) = target.target_get_mut(&meerkat_path)? {
             arr.extend(results.into_iter().map(Value::from));
             return Ok(Value::Null);
         }

@@ -38,7 +38,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
             let target = ctx.target_mut();
             let meerkat_path =
                 OwnedTargetPath::event("._meerkat_.vertices".parse::<OwnedValuePath>().unwrap());
-            if let Some(Value::Array(ref mut arr)) = target.target_get_mut(&meerkat_path)? {
+            if let Some(Value::Array(arr)) = target.target_get_mut(&meerkat_path)? {
                 arr.push(Value::from(vertex));
                 return Ok(Value::Null);
             }
