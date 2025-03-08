@@ -242,32 +242,33 @@ impl PatternMatcher {
             return Err(Box::new(PatternMatcherError::ParseError(
                 "Only one output line is allowed".to_string(),
             )));
-        } else if output_strs.is_empty() {
+        }
+        if output_strs.is_empty() {
             //TODO we return all captured aliases in this case
             return Err(Box::new(PatternMatcherError::ParseError(
                 "At least one output line is required".to_string(),
             )));
-        } else {
-            let output_str = &output_strs[0];
-            // m as movieId, m.title as movie, p as personId, p.name as actor
-            let output_regex =
-                Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
+        }
 
-            for captures in output_regex.captures_iter(output_str.as_bytes()) {
-                let captures = captures.unwrap();
-                dbg!(&captures);
-                let alias = get_capture(&captures, "alias").unwrap();
-                let field = get_capture(&captures, "field").unwrap_or_else(|| "id".to_string());
-                let rename = get_capture(&captures, "rename").unwrap_or_else(|| field.clone());
+        let output_str = &output_strs[0];
+        // m as movieId, m.title as movie, p as personId, p.name as actor
+        let output_regex =
+            Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
 
-                if let Some(output_mapping) = outputs.iter_mut().find(|o| o.alias == alias) {
-                    output_mapping.fields.push((field, rename));
-                } else {
-                    outputs.push(OutputMapping {
-                        alias,
-                        fields: vec![(field, rename)],
-                    });
-                }
+        for captures in output_regex.captures_iter(output_str.as_bytes()) {
+            let captures = captures.unwrap();
+            dbg!(&captures);
+            let alias = get_capture(&captures, "alias").unwrap();
+            let field = get_capture(&captures, "field").unwrap_or_else(|| "id".to_string());
+            let rename = get_capture(&captures, "rename").unwrap_or_else(|| field.clone());
+
+            if let Some(output_mapping) = outputs.iter_mut().find(|o| o.alias == alias) {
+                output_mapping.fields.push((field, rename));
+            } else {
+                outputs.push(OutputMapping {
+                    alias,
+                    fields: vec![(field, rename)],
+                });
             }
         }
 
