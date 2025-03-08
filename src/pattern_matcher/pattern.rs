@@ -471,12 +471,7 @@ impl PatternMatcher {
                         {
                             if !a.is_empty() {
                                 println!("entry for {} is not empty", v2_alias);
-                                *a = a
-                                    .iter()
-                                    .cloned()
-                                    .filter(|item| record_ids.contains(item))
-                                    .collect::<Vec<_>>()
-                                    .into()
+                                a.retain(|item| record_ids.contains(item));
                             } else {
                                 println!("entry for {} is empty", v2_alias);
                                 a.extend(record_ids)
