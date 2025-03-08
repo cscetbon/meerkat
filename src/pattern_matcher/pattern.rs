@@ -593,11 +593,24 @@ impl PatternMatcher {
                     new_pattern.v1_alias_info.in_cache = true;
                 }
             } else {
-                v1_alias_is_none = true;
+                let potential_alias = &edge_pattern.v1_table;
+                if aliases.contains_key(potential_alias) {
+                    new_pattern.v1_alias_info.alias = Some(potential_alias.clone());
+                    new_pattern.v1_alias_info.in_cache = true;
+                } else {
+                    v1_alias_is_none = true;
+                }
             }
 
             if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
                 if aliases.contains_key(&v2_alias.clone()) {
+                    new_pattern.v2_alias_info.in_cache = true;
+                }
+            } else {
+                // Added block to check if the table name is not an alias and set the alias to the table name
+                let potential_alias = &edge_pattern.v2_table;
+                if aliases.contains_key(potential_alias) {
+                    new_pattern.v2_alias_info.alias = Some(potential_alias.clone());
                     new_pattern.v2_alias_info.in_cache = true;
                 }
             }
