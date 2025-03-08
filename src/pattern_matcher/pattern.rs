@@ -169,12 +169,13 @@ impl PatternMatcher {
                 .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
         }
 
+        // TODO: allow to alias an edge as well
         let edge_pattern_regex = Regex::new(
             r#"(?x)
                (?:(?P<v1_alias>\w+):)?
                (?P<v1_table>\w+)
                (?P<direction1><-|->)
-               (?P<edge>[^><]+)
+               \(?(?P<edge>\w+)(?:\s+where\s+(?P<condition>.*)\))?
                (?P<direction2><-|->)
                (?:(?P<v2_alias>\w+):)?
                (?P<v2_table>\w+)"#,
@@ -189,13 +190,13 @@ impl PatternMatcher {
                 let v1_alias = get_capture(&captures, "v1_alias");
                 let v1_table = get_capture(&captures, "v1_table").unwrap();
                 let edge = get_capture(&captures, "edge").unwrap();
+                let conditions = get_capture(&captures, "condition");
                 let direction = match get_capture(&captures, "direction1").unwrap().as_str() {
                     "->" => Direction::Right,
                     _ => Direction::Left,
                 };
                 let v2_alias = get_capture(&captures, "v2_alias");
                 let v2_table = get_capture(&captures, "v2_table").unwrap();
-                let conditions = None; // Assuming no conditions for now
 
                 patterns.push(Pattern::Edge(EdgePattern {
                     v1_alias_info: AliasInfo {
@@ -311,12 +312,21 @@ impl PatternMatcher {
 
         let matched_pattern = patterns.swap_remove(matched_index);
 
+        fn extract_existing_filter(conditions: &Option<String>) -> String {
+            if let Some(conditions) = conditions {
+                format!(" AND {}", conditions)
+            } else {
+                "".to_string()
+            }
+        }
+
         if cmp == "<" {
             let direction = matched_pattern.direction.to_string();
             let query = format!(
-                r#"{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} contains {}"#,
+                r#"{}{direction}({} where timestamp {cmp} <datetime>$timestamp{}){direction}{} contains {}"#,
                 aliases.get(matched_pattern.v1_alias_info.alias.as_ref()?)?,
                 matched_pattern.edge,
+                extract_existing_filter(&matched_pattern.conditions),
                 matched_pattern.v2_table,
                 aliases.get(matched_pattern.v2_alias_info.alias.as_ref()?)?,
             );
@@ -372,8 +382,12 @@ impl PatternMatcher {
                         let v2 = get_alias_value_from_cache(&aliases, v2_alias.clone());
 
                         let query_string = format!(
-                            "{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} contains {}",
-                            v1, edge_pattern.edge, edge_pattern.v2_table, v2,
+                            "{}{direction}({} where timestamp {cmp} <datetime>$timestamp{}){direction}{} contains {}",
+                            v1,
+                            edge_pattern.edge,
+                            extract_existing_filter(&edge_pattern.conditions),
+                            edge_pattern.v2_table,
+                            v2,
                         );
                         let query = self.db.query(query_string).bind(("timestamp", timestamp));
 
@@ -401,17 +415,21 @@ impl PatternMatcher {
             }
             patterns = remaining_patterns;
             for (key, group) in grouped_patterns {
+                println!("grouped_patterns");
+                dbg!(&key);
                 let (v1_alias, v2_alias_info, v2_table) = key;
                 let v1 = get_alias_value_from_cache(&aliases, v1_alias.clone());
 
                 match v2_alias_info {
                     Some(v2_alias) => {
+                        debug!("Collecting values for alias {}", v2_alias);
                         let queries: Vec<String> = group
                             .iter()
                             .map(|(pattern, direction)| {
                                 format!(
-                                    r#"{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{}"#,
-                                    v1, pattern.edge, v2_table
+                                    r#"{v1}{direction}({edge} where timestamp {cmp} <datetime>$timestamp{filters}){direction}{v2_table}"#,
+                                    edge = pattern.edge,
+                                    filters = extract_existing_filter(&pattern.conditions),
                                 )
                             })
                             .collect();
