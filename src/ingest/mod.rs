@@ -1,7 +1,7 @@
 use log::{debug, error, warn};
 use std::collections::BTreeMap;
 use vrl::compiler::runtime::{Runtime, Terminate};
-use vrl::compiler::{compile, Function, Program, TargetValue, TimeZone};
+use vrl::compiler::{Function, Program, TargetValue, TimeZone, compile};
 use vrl::diagnostic::{Diagnostic, DiagnosticMessage, Formatter};
 use vrl::prelude::ExpressionError;
 use vrl::value::{Secrets, Value};
