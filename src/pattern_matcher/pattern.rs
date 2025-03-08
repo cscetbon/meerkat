@@ -162,12 +162,9 @@ impl PatternMatcher {
         let mut actions = Vec::new();
         let mut outputs: Vec<OutputMapping> = Vec::new();
 
-        let edge_regex = regex::Regex::new(r#"(?:(?:(\w+):)?\w+)|(?:<-|->)"#)?;
-
         let mut relations_in_pattern_strs = Vec::new();
         for pattern_str in pattern_strs.iter() {
-            relations_in_pattern_strs
-                .extend(get_relations(pattern_str.clone(), edge_regex.clone())?);
+            relations_in_pattern_strs.extend(get_relations(pattern_str.clone())?);
         }
         let pattern_strs = relations_in_pattern_strs;
 

@@ -39,7 +39,7 @@ struct EdgeProcessor;
 
 impl EdgeProcessor {
     fn get_edges(input: String) -> Result<Vec<String>, String> {
-        get_relations(input, Regex::new(r"((?:@\w+|@|\w+)|(?:->|<-))").unwrap())
+        get_relations(input)
     }
 
     fn extract_id(root: &Value, path: &OwnedValuePath) -> Resolved {

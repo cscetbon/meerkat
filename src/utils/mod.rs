@@ -1,10 +1,21 @@
 use regex::Regex;
 
-pub fn get_relations(input: String, regex: Regex) -> Result<Vec<String>, String> {
-    let parts: Vec<String> = regex
-        .captures_iter(&input)
-        .map(|c| c.get(0).unwrap().as_str().to_string())
-        .collect();
+pub fn get_relations(input: String) -> Result<Vec<String>, String> {
+    let re = Regex::new(r"->|<-").unwrap();
+    let mut parts = Vec::new();
+    let mut last_end = 0;
+
+    for mat in re.find_iter(&input) {
+        if last_end != mat.start() {
+            parts.push(&input[last_end..mat.start()]);
+        }
+        parts.push(mat.as_str());
+        last_end = mat.end();
+    }
+
+    if last_end < input.len() {
+        parts.push(&input[last_end..]);
+    }
 
     if parts.len() % 4 != 1 {
         return Err(format!(
