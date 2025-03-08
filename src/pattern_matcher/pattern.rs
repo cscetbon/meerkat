@@ -143,15 +143,8 @@ impl From<regex::Error> for PatternMatcherError {
     }
 }
 
-fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> {
-    captures
-        .name(name)
-        .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
-}
-
 impl PatternMatcher {
     fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
-        println!("input: {}", input);
         let (pattern_strs, action_strs, output_strs) = matcher::parse(input)?;
 
         dbg!(&pattern_strs);
@@ -169,6 +162,12 @@ impl PatternMatcher {
         let pattern_strs = relations_in_pattern_strs;
 
         dbg!(&pattern_strs);
+
+        fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> {
+            captures
+                .name(name)
+                .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
+        }
 
         let edge_pattern_regex = Regex::new(
             r#"(?x)
