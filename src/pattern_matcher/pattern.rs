@@ -439,60 +439,52 @@ impl PatternMatcher {
 
                         let mut result = self
                             .db
-                            .query(queries.join(";"))
+                            .query(format!("array::intersect({})", queries.join(",")))
                             .bind(("timestamp", timestamp))
                             .await
                             .ok()?;
 
                         dbg!(&result);
 
-                        let mut results: Option<Vec<RecordId>> = None;
-                        for i in 0..result.num_statements() {
-                            let v: Vec<RecordId> = result.take(i).unwrap();
-                            dbg!(&v);
-                            results = match results {
-                                Some(existing_results) => Some(
-                                    existing_results
-                                        .into_iter()
-                                        .filter(|item| v.contains(item))
-                                        .collect(),
-                                ),
-                                None => Some(v),
-                            };
-                        }
-                        let results = results.unwrap_or_default();
-                        if results.is_empty() {
+                        let record_ids: Vec<RecordId> = result.take(0).ok()?;
+                        dbg!(&record_ids);
+                        if record_ids.is_empty() {
                             dbg!(format!("(v1({v1}), v2({v2_alias})) can't find a match"));
                             return None;
                         }
+                        dbg!(&record_ids);
+                        dbg!(&relations);
                         // TODO: should we ensure we don't have duplicates ? I don't think so
                         relations
                             .entry(v1.clone().to_string().parse().unwrap())
                             .or_insert_with(Vec::new)
                             .extend(
-                                results
+                                record_ids
                                     .iter()
                                     .map(|v| v.clone().to_string().parse().unwrap()),
                             );
+                        dbg!(&relations);
 
                         if let Value::Multiple(a) = collected_aliases
                             .entry(v2_alias.clone())
                             .or_insert_with(|| Value::Multiple(Vec::<RecordId>::new()))
                         {
                             if !a.is_empty() {
+                                println!("entry for {} is not empty", v2_alias);
                                 *a = a
                                     .iter()
                                     .cloned()
-                                    .filter(|item| results.contains(item))
+                                    .filter(|item| record_ids.contains(item))
                                     .collect::<Vec<_>>()
-                                    .into();
+                                    .into()
                             } else {
-                                let values = results.into_iter().collect::<Vec<_>>();
-                                a.extend(values);
+                                println!("entry for {} is empty", v2_alias);
+                                a.extend(record_ids)
                             }
                         }
                     }
                     None => {
+                        debug!("Ensuring query return something");
                         for (pattern, direction) in group {
                             let query_string = format!(
                                 "{}{direction}({} where timestamp {cmp} <datetime>$timestamp){direction}{} != []",
