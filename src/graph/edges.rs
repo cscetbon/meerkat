@@ -1,17 +1,15 @@
 use crate::graph::utils::remove_sub_objects;
 use crate::utils::get_relations;
-use lazy_static::lazy_static;
 use log::debug;
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
 };
 
-lazy_static! {
-    static ref RE_PARTS_REGEX: Regex = Regex::new(r"(@\w+|@|\w+)").unwrap();
-}
+static RE_PARTS_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(@\w+|@|\w+)").unwrap());
 
 #[derive(Debug)]
 struct RelateEdge {

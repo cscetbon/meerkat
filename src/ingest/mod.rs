@@ -10,7 +10,7 @@ mod utils;
 use crate::graph;
 use graph::{edges::CreateEdges, id::RecordId, vertex::CreateVertex};
 use std::fmt;
-use utils::{re_edges, re_vertex};
+use utils::{RE_EDGES, RE_VERTEX};
 
 pub struct CompiledProgram {
     program: Program,
@@ -52,10 +52,10 @@ impl CompiledProgram {
         let source_code = load_content
             .lines()
             .map(|line| {
-                let line = re_vertex
+                let line = RE_VERTEX
                     .replace_all(line, "create_vertex!(.$1)")
                     .to_string();
-                re_edges
+                RE_EDGES
                     .replace_all(&line, "create_edges!(\"$1\")")
                     .to_string()
             })

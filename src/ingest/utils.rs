@@ -1,6 +1,8 @@
 use regex::Regex;
+use std::sync::LazyLock;
 
-lazy_static::lazy_static! {
-    pub static ref re_vertex: Regex = Regex::new(r"^\s*\+\s*@([^<->]*)$").unwrap();
-    pub static ref re_edges: Regex = Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap();
-}
+pub static RE_VERTEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\+\s*@([^<->]*)$").unwrap());
+
+pub static RE_EDGES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\+\s*(.*[<->].*)$").unwrap());

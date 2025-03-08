@@ -2539,7 +2539,6 @@ dependencies = [
  "encoding_rs",
  "env_logger",
  "itertools 0.14.0",
- "lazy_static",
  "log",
  "pcre2",
  "pest",

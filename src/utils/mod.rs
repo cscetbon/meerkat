@@ -1,11 +1,13 @@
 use regex::Regex;
+use std::sync::LazyLock;
+
+static RE_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"->|<-").unwrap());
 
 pub fn get_relations(input: String) -> Result<Vec<String>, String> {
-    let re = Regex::new(r"->|<-").unwrap();
     let mut parts = Vec::new();
     let mut last_end = 0;
 
-    for mat in re.find_iter(&input) {
+    for mat in RE_SPLIT.find_iter(&input) {
         if last_end != mat.start() {
             parts.push(&input[last_end..mat.start()]);
         }
