@@ -5,14 +5,14 @@ use super::utils::{
 };
 use super::{action::ActionPattern, output::OutputMapping};
 use crate::pattern_matcher::matcher;
-use crate::pattern_matcher::utils::{get_alias_value_from_cache, is_valid, Value};
+use crate::pattern_matcher::utils::{Value, get_alias_value_from_cache, is_valid};
 use crate::utils::get_relations;
 use log::{debug, warn};
 use pcre2::bytes::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
-use surrealdb::{engine::any::Any, RecordId, Surreal};
+use surrealdb::{RecordId, Surreal, engine::any::Any};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Direction {
@@ -300,6 +300,7 @@ impl PatternMatcher {
             return None;
         }
         debug!("matched_index: {:?}", matched_index);
+        dbg!(&matched_index);
         let mut aliases = aliases.clone();
         let mut relations = relations.clone();
         if relations.len() != 1 {
@@ -358,6 +359,8 @@ impl PatternMatcher {
             no_more_work = true;
             // sort patterns based on known aliases. if an alias is known then we would at least have v1 set
             patterns = Self::adjust_pattern_directions(&patterns, &aliases);
+            dbg!(&patterns);
+
             let mut remaining_patterns = Vec::new();
             let mut collected_aliases = HashMap::new();
 
@@ -629,8 +632,8 @@ impl PatternMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surrealdb::engine::any::connect;
     use surrealdb::Surreal;
+    use surrealdb::engine::any::connect;
 
     async fn get_db() -> surrealdb::Result<Surreal<Any>> {
         let db = connect("mem://").await?;
@@ -797,7 +800,14 @@ mod tests {
     #[tokio::test]
     async fn test_match_edges_returns_none() {
         let db = get_db().await.unwrap();
-        let pattern_matcher = PatternMatcher::new("", db);
+        let pattern_matcher = PatternMatcher::new(
+            r#"
+                /
+                    u:user->has_rated->m:movie
+                / -> m as movieId
+            "#,
+            db,
+        );
 
         let aliases: HashMap<String, Value> = HashMap::new();
         let mut initial_relations: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
@@ -827,13 +837,27 @@ mod tests {
     #[tokio::test]
     async fn test_match_edges_pre_update() {
         let db = get_db().await.unwrap();
+        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z".parse().unwrap();
         db.query("CREATE user:1, movie:1, person:10")
-            .query(r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: d"2025-01-20T01:12:50.000Z"}"#)
-            .query("RELATE person:10->acted_in->movie:1")
-            .query("RELATE movie:1<-directed<-person:10")
+            .query(
+                r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: $timestamp}"#,
+            )
+            .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: $timestamp}"#)
+            .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: $timestamp}"#)
+            .bind(("timestamp", timestamp))
             .await
             .unwrap();
-        let pattern_matcher = PatternMatcher::new("", db);
+        let pattern_matcher = PatternMatcher::new(
+            r#"
+                /
+                    u:user->(has_rated where rating >= 4)->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
+            db,
+        )
+        .expect("Pattern matcher should be created");
 
         let mut aliases = HashMap::new();
         aliases.insert("u".to_string(), Value::Single(RecordId::from(("user", 1))));
