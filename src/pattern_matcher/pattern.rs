@@ -869,12 +869,9 @@ mod tests {
             vec!["movie:1".to_string().parse().unwrap()],
         );
 
-        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.665Z"
-            .parse()
-            .expect("Invalid datetime format");
+        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.665Z".parse().unwrap();
         let matched_index = 0;
         let pre_update_matches = pattern_matcher
-            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
