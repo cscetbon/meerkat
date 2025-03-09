@@ -465,17 +465,16 @@ impl PatternMatcher {
                             );
                         dbg!(&relations);
 
-                        if let Value::Multiple(a) = collected_aliases
+                        let entry = collected_aliases
                             .entry(v2_alias.clone())
-                            .or_insert_with(|| Value::Multiple(Vec::<RecordId>::new()))
-                        {
-                            if !a.is_empty() {
-                                println!("entry for {} is not empty", v2_alias);
-                                a.retain(|item| record_ids.contains(item));
-                            } else {
-                                println!("entry for {} is empty", v2_alias);
-                                a.extend(record_ids)
-                            }
+                            .or_insert_with(|| Vec::<RecordId>::new());
+
+                        if !entry.is_empty() {
+                            println!("entry for {} is not empty", v2_alias);
+                            entry.retain(|item| record_ids.contains(item));
+                        } else {
+                            println!("entry for {} is empty", v2_alias);
+                            entry.extend(record_ids)
                         }
                     }
                     None => {
@@ -495,7 +494,11 @@ impl PatternMatcher {
                     }
                 }
             }
-            aliases.extend(collected_aliases.clone().into_iter());
+            aliases.extend(
+                collected_aliases
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::Multiple(v))),
+            );
             dbg!(&aliases);
         }
         return Some(relations);
