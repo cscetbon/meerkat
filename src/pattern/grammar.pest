@@ -1,8 +1,8 @@
 WHITESPACE = _{ " " | "\t" }
 
-input = { NEWLINE* ~ _match_block ~ NEWLINE? ~ ("->" ~ NEWLINE? ~ output)* ~ NEWLINE? }
+input = { NEWLINE* ~ match ~ NEWLINE? ~ ("->" ~ NEWLINE? ~ output)* ~ NEWLINE? }
 
-_match_block = _{ "/" ~ NEWLINE* ~ patterns ~ actions ~ "/" }
+match = _{ "/" ~ NEWLINE* ~ patterns ~ actions ~ "/" }
 
 patterns = { (((pattern ~ NEWLINE+)* ~ pattern) | pattern) ~ NEWLINE* }
 content  = { (!NEWLINE ~ !"/" ~ ANY)+ }

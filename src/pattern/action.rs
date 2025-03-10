@@ -1,4 +1,4 @@
-use super::pattern::Direction;
+use super::matching::Direction;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionPattern {

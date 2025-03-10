@@ -1,113 +1,19 @@
-use super::event::Event;
-use super::matcher::Rule;
-use super::utils::{
+use super::error::PatternMatcherError;
+use super::types::{AliasInfo, Direction, EdgePattern, MatchType, Pattern};
+use crate::pattern::event::Event;
+use crate::pattern::parser;
+
+use crate::pattern::utils::{Value, get_alias_value_from_cache, is_valid};
+use crate::pattern::utils::{
     calculate_full_paths, find_new_elements, get_matched_pattern_index_and_store_aliases,
 };
-use super::{action::ActionPattern, output::OutputMapping};
-use crate::pattern_matcher::matcher;
-use crate::pattern_matcher::utils::{Value, get_alias_value_from_cache, is_valid};
+use crate::pattern::{action::ActionPattern, output::OutputMapping};
 use crate::utils::get_relations;
 use log::{debug, warn};
 use pcre2::bytes::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::fmt;
 use surrealdb::{RecordId, Surreal, engine::any::Any};
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Direction {
-    Left,
-    Right,
-}
-
-impl ToString for Direction {
-    fn to_string(&self) -> String {
-        match self {
-            Direction::Left => "<-".to_string(),
-            Direction::Right => "->".to_string(),
-        }
-    }
-}
-
-impl From<String> for Direction {
-    fn from(s: String) -> Self {
-        match s.as_str() {
-            "<-" => Direction::Left,
-            "->" => Direction::Right,
-            _ => panic!("Invalid direction"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AliasInfo {
-    pub alias: Option<String>,
-    pub in_cache: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct EdgePattern {
-    pub v1_alias_info: AliasInfo,
-    pub v1_table: String,
-    pub edge: String,
-    pub conditions: Option<String>,
-    pub direction: Direction,
-    pub v2_alias_info: AliasInfo,
-    pub v2_table: String,
-}
-
-impl EdgePattern {
-    pub fn new(
-        v1_alias: Option<String>,
-        v1_table: String,
-        edge: String,
-        conditions: Option<String>,
-        direction: Direction,
-        v2_alias: Option<String>,
-        v2_table: String,
-    ) -> Result<Self, String> {
-        if v1_alias.is_none() && v2_alias.is_none() {
-            return Err("at least one alias must be provided".to_string());
-        }
-
-        Ok(EdgePattern {
-            v1_alias_info: AliasInfo {
-                alias: v1_alias,
-                in_cache: false,
-            },
-            v1_table,
-            edge,
-            conditions,
-            direction,
-            v2_alias_info: AliasInfo {
-                alias: v2_alias,
-                in_cache: false,
-            },
-            v2_table,
-        })
-    }
-
-    pub fn with_reversed_direction(&self) -> EdgePattern {
-        let mut new_pattern = self.clone();
-        new_pattern.direction = match self.direction {
-            Direction::Left => Direction::Right,
-            Direction::Right => Direction::Left,
-        };
-
-        std::mem::swap(
-            &mut new_pattern.v1_alias_info,
-            &mut new_pattern.v2_alias_info,
-        );
-        std::mem::swap(&mut new_pattern.v1_table, &mut new_pattern.v2_table);
-
-        new_pattern
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pattern {
-    Edge(EdgePattern),
-}
 
 pub struct PatternMatcher {
     patterns: Vec<Pattern>,
@@ -116,36 +22,9 @@ pub struct PatternMatcher {
     db: Surreal<Any>,
 }
 
-enum MatchType {
-    PreUpdate(chrono::DateTime<chrono::Utc>),
-    PostUpdate(chrono::DateTime<chrono::Utc>),
-}
-#[derive(Debug)]
-pub enum PatternMatcherError {
-    RegexError(regex::Error),
-    ParseError(String),
-}
-
-impl fmt::Display for PatternMatcherError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PatternMatcherError::RegexError(e) => write!(f, "Regex error: {}", e),
-            PatternMatcherError::ParseError(e) => write!(f, "Parse error: {}", e),
-        }
-    }
-}
-
-impl Error for PatternMatcherError {}
-
-impl From<regex::Error> for PatternMatcherError {
-    fn from(err: regex::Error) -> PatternMatcherError {
-        PatternMatcherError::RegexError(err)
-    }
-}
-
 impl PatternMatcher {
     fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
-        let (pattern_strs, action_strs, output_strs) = matcher::parse(input)?;
+        let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
 
         dbg!(&pattern_strs);
         dbg!(&action_strs);
@@ -349,7 +228,11 @@ impl PatternMatcher {
 
         // TODO we need to add new relations and take into account that aliases are vectors now, so we'll need to loop over them
         loop {
+            // TODO here we try again and again and we shouldn't
+            debug!("loop d");
+            println!("loop p");
             if patterns.is_empty() {
+                debug!("patterns is empty");
                 break;
             }
             if no_more_work {
@@ -374,6 +257,7 @@ impl PatternMatcher {
                 let direction = new_pattern.direction.to_string();
 
                 if edge_pattern.v1_alias_info.in_cache {
+                    debug!("v1_alias_info.in_cache");
                     no_more_work = false;
                     let v1_alias = edge_pattern.v1_alias_info.alias.clone().unwrap();
 
@@ -402,6 +286,7 @@ impl PatternMatcher {
                         no_more_work = false; // not sure we need it here
                         continue;
                     } else {
+                        debug!("v2_alias_info.in_cache is false");
                         let key = (
                             v1_alias.clone(),
                             edge_pattern.v2_alias_info.alias.clone(),
@@ -419,7 +304,7 @@ impl PatternMatcher {
             }
             patterns = remaining_patterns;
             for (key, group) in grouped_patterns {
-                println!("grouped_patterns");
+                debug!("grouped_patterns");
                 dbg!(&key);
                 let (v1_alias, v2_alias_info, v2_table) = key;
                 let v1 = get_alias_value_from_cache(&aliases, v1_alias.clone());
@@ -473,10 +358,10 @@ impl PatternMatcher {
                             .or_insert_with(|| Vec::<RecordId>::new());
 
                         if !entry.is_empty() {
-                            println!("entry for {} is not empty", v2_alias);
+                            debug!("entry for {} is not empty", v2_alias);
                             entry.retain(|item| record_ids.contains(item));
                         } else {
-                            println!("entry for {} is empty", v2_alias);
+                            debug!("entry for {} is empty", v2_alias);
                             entry.extend(record_ids)
                         }
                     }
@@ -511,7 +396,7 @@ impl PatternMatcher {
         // Events are received by live query or other process
 
         /*
-            Example of an event for an edge
+            # Example of an event for an edge
             {
                 id: directed:9qneextk5eaybx4q606u,
                 in: person:13,
@@ -901,7 +786,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_match_edges_post_update() {
-        println!("HERE ");
         let db = get_db().await.unwrap();
         db.query("CREATE user:1, movie:1, person:10")
             .query(r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: d"2025-01-20T01:12:50.000Z"}"#)

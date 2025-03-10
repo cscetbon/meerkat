@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::panic;
 use std::process;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 use surrealdb::engine::any::Any;
 use surrealdb::{RecordId, Surreal};
@@ -21,7 +21,7 @@ mod cli;
 mod database;
 mod graph;
 mod ingest;
-mod pattern_matcher;
+mod pattern;
 mod prelude;
 mod sources;
 mod utils;

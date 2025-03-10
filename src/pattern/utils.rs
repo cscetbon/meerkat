@@ -1,10 +1,10 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use surrealdb::{engine::any::Any, RecordId, Surreal};
+use surrealdb::RecordId;
 
 use super::{
     event::Event,
-    pattern::{Direction, EdgePattern, Pattern},
+    matching::{Direction, Pattern},
 };
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq, Hash)]

@@ -1,8 +1,8 @@
-use pest::iterators::Pair;
 use pest::Parser;
+use pest::iterators::Pair;
 
 #[derive(Parser)]
-#[grammar = "pattern_matcher/grammar.pest"]
+#[grammar = "pattern/grammar.pest"]
 struct MyParser;
 
 pub fn parse(
@@ -60,7 +60,7 @@ mod tests {
         let input = r#"
         /
             u:user->has_rated->m:movie<-was_awarded<-award
-            u:user->has_rated->m:movie
+            u:user->has_liked->m:movie
             + p->acted_and_directed->m
             + p->acted_and_directed->m
         / -> m as movieId, m.title as movie, p as personId, p.name as actor
@@ -72,7 +72,7 @@ mod tests {
             patterns,
             vec![
                 "u:user->has_rated->m:movie<-was_awarded<-award",
-                "u:user->has_rated->m:movie",
+                "u:user->has_liked->m:movie",
             ]
         );
         assert_eq!(
