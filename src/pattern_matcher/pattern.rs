@@ -884,13 +884,13 @@ mod tests {
             Some(
                 [
                     (
-                        RecordId::from(("movie", 1)),
-                        vec![RecordId::from(("person", 10))]
-                    ),
-                    (
                         RecordId::from(("user", 1)),
                         vec![RecordId::from(("movie", 1))]
-                    )
+                    ),
+                    (
+                        RecordId::from(("movie", 1)),
+                        vec![RecordId::from(("person", 10))],
+                    ),
                 ]
                 .iter()
                 .cloned()
