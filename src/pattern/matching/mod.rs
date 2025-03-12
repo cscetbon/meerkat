@@ -1,5 +1,6 @@
 mod error;
-mod pattern_matcher;
+mod pattern_parser;
 mod types;
 
-pub use types::{AliasInfo, Direction, EdgePattern, Pattern};
+pub mod pattern_matcher;
+pub use types::{Direction, Pattern};

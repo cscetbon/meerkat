@@ -1,5 +1,4 @@
-use super::error::PatternMatcherError;
-use super::types::{AliasInfo, Direction, EdgePattern, MatchType, Pattern};
+use super::types::{EdgePattern, MatchType, Pattern};
 use crate::pattern::event::Event;
 use crate::pattern::parser;
 
@@ -10,7 +9,6 @@ use crate::pattern::utils::{
 use crate::pattern::{action::ActionPattern, output::OutputMapping};
 use crate::utils::get_relations;
 use log::{debug, warn};
-use pcre2::bytes::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use surrealdb::{RecordId, Surreal, engine::any::Any};
@@ -25,131 +23,18 @@ pub struct PatternMatcher {
 impl PatternMatcher {
     fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
         let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
-
         dbg!(&pattern_strs);
         dbg!(&action_strs);
         dbg!(&output_strs);
-
-        let mut patterns = Vec::new();
-        let mut actions = Vec::new();
-        let mut outputs: Vec<OutputMapping> = Vec::new();
-
         let mut relations_in_pattern_strs = Vec::new();
         for pattern_str in pattern_strs.iter() {
             relations_in_pattern_strs.extend(get_relations(pattern_str.clone())?);
         }
         let pattern_strs = relations_in_pattern_strs;
 
-        dbg!(&pattern_strs);
-
-        fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> {
-            captures
-                .name(name)
-                .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
-        }
-
-        // TODO: allow to alias an edge as well
-        let edge_pattern_regex = Regex::new(
-            r#"(?x)
-               (?:(?P<v1_alias>\w+):)?
-               (?P<v1_table>\w+)
-               (?P<direction1><-|->)
-               \(?(?P<edge>\w+)(?:\s+where\s+(?P<condition>.*)\))?
-               (?P<direction2><-|->)
-               (?:(?P<v2_alias>\w+):)?
-               (?P<v2_table>\w+)"#,
-        )?;
-
-        for pattern_str in pattern_strs {
-            dbg!(&pattern_str);
-
-            if let Some(captures) = edge_pattern_regex.captures(pattern_str.as_bytes())? {
-                dbg!(&captures);
-
-                let v1_alias = get_capture(&captures, "v1_alias");
-                let v1_table = get_capture(&captures, "v1_table").unwrap();
-                let edge = get_capture(&captures, "edge").unwrap();
-                let conditions = get_capture(&captures, "condition");
-                let direction = match get_capture(&captures, "direction1").unwrap().as_str() {
-                    "->" => Direction::Right,
-                    _ => Direction::Left,
-                };
-                let v2_alias = get_capture(&captures, "v2_alias");
-                let v2_table = get_capture(&captures, "v2_table").unwrap();
-
-                patterns.push(Pattern::Edge(EdgePattern {
-                    v1_alias_info: AliasInfo {
-                        alias: v1_alias,
-                        in_cache: false,
-                    },
-                    v1_table,
-                    edge,
-                    conditions,
-                    direction,
-                    v2_alias_info: AliasInfo {
-                        alias: v2_alias,
-                        in_cache: false,
-                    },
-                    v2_table,
-                }));
-            }
-        }
-
-        // p->acted_and_directed->m
-        let action_regex = Regex::new(
-            r#"(?x)
-               (?P<from_alias>\w+)
-               (?P<direction><-|->)
-               (?P<edge>[^><]+)
-               \k<direction>
-               (?P<to_alias>\w+)"#,
-        )?;
-
-        for action_str in action_strs {
-            if let Some(captures) = action_regex.captures(action_str.as_bytes())? {
-                dbg!(&captures);
-                actions.push(ActionPattern {
-                    from_alias: get_capture(&captures, "from_alias").unwrap(),
-                    edge: get_capture(&captures, "edge").unwrap(),
-                    direction: Direction::from(get_capture(&captures, "direction").unwrap()),
-                    to_alias: get_capture(&captures, "to_alias").unwrap(),
-                });
-            }
-        }
-
-        if output_strs.len() > 1 {
-            return Err(Box::new(PatternMatcherError::ParseError(
-                "Only one output line is allowed".to_string(),
-            )));
-        }
-        if output_strs.is_empty() {
-            //TODO we return all captured aliases in this case
-            return Err(Box::new(PatternMatcherError::ParseError(
-                "At least one output line is required".to_string(),
-            )));
-        }
-
-        let output_str = &output_strs[0];
-        // m as movieId, m.title as movie, p as personId, p.name as actor
-        let output_regex =
-            Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
-
-        for captures in output_regex.captures_iter(output_str.as_bytes()) {
-            let captures = captures.unwrap();
-            dbg!(&captures);
-            let alias = get_capture(&captures, "alias").unwrap();
-            let field = get_capture(&captures, "field").unwrap_or_else(|| "id".to_string());
-            let rename = get_capture(&captures, "rename").unwrap_or_else(|| field.clone());
-
-            if let Some(output_mapping) = outputs.iter_mut().find(|o| o.alias == alias) {
-                output_mapping.fields.push((field, rename));
-            } else {
-                outputs.push(OutputMapping {
-                    alias,
-                    fields: vec![(field, rename)],
-                });
-            }
-        }
+        let patterns = Self::parse_patterns(&pattern_strs)?;
+        let actions = Self::parse_actions(&action_strs)?;
+        let outputs = Self::parse_outputs(&output_strs)?;
 
         Ok(PatternMatcher {
             patterns,
@@ -517,13 +402,19 @@ impl PatternMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surrealdb::Surreal;
+    use crate::pattern::matching::Direction;
     use surrealdb::engine::any::connect;
 
     async fn get_db() -> surrealdb::Result<Surreal<Any>> {
         let db = connect("mem://").await?;
         db.use_ns("test").use_db("test").await?;
         Ok(db)
+    }
+
+    impl PatternMatcher {
+        pub fn get_fields(&self) -> (&Vec<Pattern>, &Vec<ActionPattern>, &Vec<OutputMapping>) {
+            (&self.patterns, &self.actions, &self.outputs)
+        }
     }
 
     #[tokio::test]
@@ -603,22 +494,16 @@ mod tests {
         assert!(!edge_pattern_cd.v2_alias_info.in_cache);
     }
 
-    impl PatternMatcher {
-        pub fn get_fields(&self) -> (&Vec<Pattern>, &Vec<ActionPattern>, &Vec<OutputMapping>) {
-            (&self.patterns, &self.actions, &self.outputs)
-        }
-    }
-
     #[tokio::test]
     async fn test_new_pattern_matcher() {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                /
-                    u:user->has_rated->m:movie<-was_awarded<-award
-                    + p->acted_and_directed->m
-                / -> m as movieId, m.title as movie, p as personId, p.name as actor
-            "#,
+                    /
+                        u:user->has_rated->m:movie<-was_awarded<-award
+                        + p->acted_and_directed->m
+                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
+                "#,
             db,
         )
         .expect("Pattern matcher should be created");
@@ -683,16 +568,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_match_edges_returns_none() {
+    async fn test_match_edges_returns_none_when_edge_is_missing() {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                /
-                    u:user->has_rated->m:movie
-                / -> m as movieId
-            "#,
+                    /
+                        u:user->has_rated->m:movie
+                    / -> m as movieId
+                "#,
             db,
-        );
+        )
+        .expect("Pattern matcher should be created");
 
         let aliases: HashMap<String, Value> = HashMap::new();
         let mut initial_relations: BTreeMap<RecordId, Vec<RecordId>> = BTreeMap::new();
@@ -707,7 +593,6 @@ mod tests {
         let matched_index = 0;
 
         let empty_matches = pattern_matcher
-            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases,
                 &initial_relations,
@@ -723,23 +608,24 @@ mod tests {
     async fn test_match_edges_pre_update() {
         let db = get_db().await.unwrap();
         let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z".parse().unwrap();
+        //TODO remove <datetime> when https://github.com/surrealdb/surrealdb/issues/2454 is fixed
         db.query("CREATE user:1, movie:1, person:10")
-            .query(
-                r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: $timestamp}"#,
-            )
-            .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: $timestamp}"#)
-            .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: $timestamp}"#)
-            .bind(("timestamp", timestamp))
-            .await
-            .unwrap();
+                .query(
+                    r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp}"#,
+                )
+                .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp}"#)
+                .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp}"#)
+                .bind(("timestamp", timestamp))
+                .await
+                .unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                /
-                    u:user->(has_rated where rating >= 4)->m:movie
-                    m:movie<-acted_in<-p:person
-                    p:person->directed->m
-                / -> m as movieId, m.title as movie, p as personId, p.name as actor
-            "#,
+                    /
+                        u:user->(has_rated where rating >= 4)->m:movie
+                        m:movie<-acted_in<-p:person
+                        p:person->directed->m
+                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
+                "#,
             db,
         )
         .expect("Pattern matcher should be created");
@@ -760,7 +646,7 @@ mod tests {
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
-                MatchType::PreUpdate(timestamp.clone()),
+                MatchType::PreUpdate(timestamp),
                 matched_index,
             )
             .await;
@@ -787,13 +673,31 @@ mod tests {
     #[tokio::test]
     async fn test_match_edges_post_update() {
         let db = get_db().await.unwrap();
+        let timestamp1: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:49.000Z".parse().unwrap();
+        let timestamp2: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z".parse().unwrap();
+        //TODO remove <datetime> when https://github.com/surrealdb/surrealdb/issues/2454 is fixed
         db.query("CREATE user:1, movie:1, person:10")
-            .query(r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: d"2025-01-20T01:12:50.000Z"}"#)
-            .query("RELATE person:10->acted_in->movie:1")
-            .query("RELATE movie:1<-directed<-person:10")
-            .await
-            .unwrap();
-        let pattern_matcher = PatternMatcher::new("", db);
+                .query(
+                    r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp1}"#,
+                )
+                .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp1}"#)
+                .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp2}"#)
+                .bind(("timestamp1", timestamp1))
+                .bind(("timestamp2", timestamp2))
+                .await
+                .unwrap();
+
+        let pattern_matcher = PatternMatcher::new(
+            r#"
+                    /
+                        u:user->(has_rated where rating >= 4)->m:movie
+                        m:movie<-acted_in<-p:person
+                        p:person->directed->m
+                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
+                "#,
+            db,
+        )
+        .expect("Pattern matcher should be created");
 
         let mut aliases = HashMap::new();
         aliases.insert("u".to_string(), Value::Single(RecordId::from(("user", 1))));
@@ -805,16 +709,22 @@ mod tests {
             vec!["movie:1".to_string().parse().unwrap()],
         );
 
-        let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z"
-            .parse()
-            .expect("Invalid datetime format");
         let matched_index = 0;
         let post_update_matches = pattern_matcher
-            .expect("Pattern matcher should be created")
             .match_edges(
                 aliases.clone(),
                 &initial_relations,
-                MatchType::PostUpdate(timestamp.clone()),
+                MatchType::PostUpdate(timestamp1),
+                matched_index,
+            )
+            .await;
+        assert_eq!(post_update_matches, None);
+
+        let post_update_matches = pattern_matcher
+            .match_edges(
+                aliases.clone(),
+                &initial_relations,
+                MatchType::PostUpdate(timestamp2),
                 matched_index,
             )
             .await;
@@ -823,13 +733,13 @@ mod tests {
             Some(
                 [
                     (
-                        RecordId::from(("movie", 1)),
-                        vec![RecordId::from(("person", 10))]
-                    ),
-                    (
                         RecordId::from(("user", 1)),
                         vec![RecordId::from(("movie", 1))]
-                    )
+                    ),
+                    (
+                        RecordId::from(("movie", 1)),
+                        vec![RecordId::from(("person", 10))],
+                    ),
                 ]
                 .iter()
                 .cloned()
