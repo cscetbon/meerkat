@@ -13,6 +13,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use surrealdb::engine::any::Any;
+use surrealdb::opt::Resource;
 use surrealdb::{RecordId, Surreal};
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
@@ -53,7 +54,11 @@ async fn scrape_source_data(
         let json: serde_json::Value = headers
             .iter()
             .zip(record.iter())
-            .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string())))
+            .map(|(k, v)| {
+                let value = serde_json::from_str(v)
+                    .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
+                (k.to_string(), value)
+            })
             .collect::<serde_json::Map<String, serde_json::Value>>()
             .into();
 
@@ -131,14 +136,14 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             let mut content = vertex.get("content").unwrap().clone();
             enrich_with_timestamp(&mut content);
             debug!("Upserting Vertex {} with content {}", vertex_id, content);
-            let output: Result<std::option::Option<serde_json::Value>, surrealdb::Error> =
-                db.upsert(&vertex_id).merge(content).await;
+            let output: Result<surrealdb::Value, surrealdb::Error> =
+                db.upsert(Resource::from(&vertex_id)).merge(content).await;
             match output {
                 Ok(_) => {
                     debug!("Vertex updated successfully: {}", vertex_id);
                 }
                 Err(err) => {
-                    error!("Failed to update vertex {}: {}", vertex_id, err)
+                    error!("Failed to update vertex '{}': {}", vertex_id, err)
                 }
             }
         }
@@ -182,7 +187,7 @@ fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
         .expect("node ID map should have one element");
     debug!("node ID {key}:{value}");
     let value = match &value {
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => format!("`{}`", s.clone()),
         _ => value.to_string(),
     };
     let node_id: RecordId = format!("{key}:{value}")

@@ -80,8 +80,10 @@ impl EdgeProcessor {
             if let Value::Object(content) = action_value {
                 if let Some(id_value) = content.get("id") {
                     if action_name.is_empty() {
-                        if let Some(id_str) = id_value.as_str() {
-                            action_name = id_str.split(':').next().unwrap_or("").to_string();
+                        if let Value::Object(map) = id_value {
+                            if let Some((key, val)) = map.iter().next() {
+                                action_name = format!("{key}:{val}").to_string();
+                            }
                         }
                     }
                     action_content = remove_sub_objects(content);
