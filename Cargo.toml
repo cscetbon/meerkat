@@ -24,3 +24,4 @@ chrono = "0.4.39"
 pest_derive = "2.7.15"
 pest = "2.7.15"
 pcre2 = "0.2.9"
+indicatif = { version = "0.17.11", features = ["rayon"] }
