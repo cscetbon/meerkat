@@ -77,6 +77,65 @@ pub fn calculate_full_paths(
     all_paths
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_calculate_full_paths() {
+        let start_entry: RecordId = "a:1".parse().unwrap();
+        let child1: RecordId = "b:1".parse().unwrap();
+        let child2: RecordId = "b:2".parse().unwrap();
+        let child3: RecordId = "b:3".parse().unwrap();
+        let grandchild1: RecordId = "c:1".parse().unwrap();
+        let grandchild2: RecordId = "c:2".parse().unwrap();
+        let grandchild3: RecordId = "c:3".parse().unwrap();
+        let grandchild4: RecordId = "c:4".parse().unwrap();
+
+        let relations = BTreeMap::from([
+            (
+                start_entry.clone(),
+                vec![child1.clone(), child2.clone(), child3.clone()],
+            ),
+            (child1.clone(), vec![grandchild1.clone()]),
+            (
+                child3.clone(),
+                vec![
+                    grandchild2.clone(),
+                    grandchild3.clone(),
+                    grandchild4.clone(),
+                ],
+            ),
+        ]);
+
+        let paths = calculate_full_paths(&relations, &start_entry);
+
+        assert_eq!(paths.len(), 5);
+        assert_eq!(
+            paths,
+            vec![
+                HashMap::from([
+                    (start_entry.clone(), child1.clone()),
+                    (child1.clone(), grandchild1.clone()),
+                ]),
+                HashMap::from([(start_entry.clone(), child2.clone()),]),
+                HashMap::from([
+                    (start_entry.clone(), child3.clone()),
+                    (child3.clone(), grandchild2.clone()),
+                ]),
+                HashMap::from([
+                    (start_entry.clone(), child3.clone()),
+                    (child3.clone(), grandchild3.clone()),
+                ]),
+                HashMap::from([
+                    (start_entry.clone(), child3.clone()),
+                    (child3.clone(), grandchild4.clone()),
+                ])
+            ]
+        );
+    }
+}
+
 pub fn find_new_elements(
     old_map: &BTreeMap<RecordId, Vec<RecordId>>,
     new_map: &BTreeMap<RecordId, Vec<RecordId>>,
