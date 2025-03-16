@@ -114,8 +114,6 @@ impl PatternMatcher {
         // TODO we need to add new relations and take into account that aliases are vectors now, so we'll need to loop over them
         loop {
             // TODO here we try again and again and we shouldn't
-            debug!("loop d");
-            println!("loop p");
             if patterns.is_empty() {
                 debug!("patterns is empty");
                 break;
@@ -343,7 +341,6 @@ impl PatternMatcher {
             return None;
         }
 
-        // Step 4: Compare the results to find new matches
         let new_matches =
             find_new_elements(&pre_update_matches.unwrap(), &post_update_matches.unwrap());
         return Some(calculate_full_paths(&new_matches, &source));
@@ -499,11 +496,11 @@ mod tests {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                    /
-                        u:user->has_rated->m:movie<-was_awarded<-award
-                        + p->acted_and_directed->m
-                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
-                "#,
+                /
+                    u:user->has_rated->m:movie<-was_awarded<-award
+                    + p->acted_and_directed->m
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
             db,
         )
         .expect("Pattern matcher should be created");
@@ -572,10 +569,10 @@ mod tests {
         let db = get_db().await.unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                    /
-                        u:user->has_rated->m:movie
-                    / -> m as movieId
-                "#,
+                /
+                    u:user->has_rated->m:movie
+                / -> m as movieId
+            "#,
             db,
         )
         .expect("Pattern matcher should be created");
