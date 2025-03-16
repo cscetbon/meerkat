@@ -308,12 +308,11 @@ impl PatternMatcher {
             ..
         } = event;
 
-        let mut initial_relations = BTreeMap::new();
         let source: RecordId = r#in.clone().to_string().parse().unwrap();
-        initial_relations.insert(
+        let initial_relations = BTreeMap::from([(
             source.clone(),
             vec![out.clone().to_string().parse().unwrap()],
-        );
+        )]);
         let pre_update_matches = self
             .match_edges(
                 aliases.clone(),
