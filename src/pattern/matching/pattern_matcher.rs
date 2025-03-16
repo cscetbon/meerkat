@@ -329,20 +329,13 @@ impl PatternMatcher {
                 MatchType::PostUpdate(timestamp.clone()),
                 matched_index,
             )
-            .await;
+            .await?;
 
         if pre_update_matches.is_none() {
-            if let Some(post_update_matches) = post_update_matches {
-                return Some(calculate_full_paths(&post_update_matches, &source));
-            }
+            return Some(calculate_full_paths(&post_update_matches, &source));
         }
 
-        if post_update_matches.is_none() {
-            return None;
-        }
-
-        let new_matches =
-            find_new_elements(&pre_update_matches.unwrap(), &post_update_matches.unwrap());
+        let new_matches = find_new_elements(&pre_update_matches.unwrap(), &post_update_matches);
         return Some(calculate_full_paths(&new_matches, &source));
     }
 
