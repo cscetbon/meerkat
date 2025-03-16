@@ -124,10 +124,12 @@ async fn load_data(
 
 fn enrich_with_timestamp(content: &mut serde_json::Value) {
     if let serde_json::Value::Object(ref mut map) = *content {
-        map.insert(
-            "timestamp".to_string(),
-            chrono::Utc::now().to_rfc3339().into(),
-        );
+        if !map.contains_key("timestamp") {
+            map.insert(
+                "timestamp".to_string(),
+                chrono::Utc::now().to_rfc3339().into(),
+            );
+        }
     }
 }
 
