@@ -3,6 +3,7 @@ use crate::prelude::*;
 extern crate pest_derive;
 use async_broadcast;
 use dirs;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use log::{debug, error};
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ async fn scrape_source_data(
     path: String,
     tx: async_broadcast::Sender<serde_json::Value>,
     notify: Arc<Notify>,
+    bar: ProgressBar,
 ) {
     // Wait until all subscribers are ready (i.e., Notify is triggered)
     debug!("Waiting on notified");
@@ -41,12 +43,12 @@ async fn scrape_source_data(
     let file = tokio::fs::File::open(&path)
         .await
         .expect("Unable to open file");
-
     debug!("File {} opened", path);
 
     let reader = tokio::io::BufReader::new(file);
     let mut rdr = csv_async::AsyncReader::from_reader(reader);
     let headers = rdr.headers().await.expect("Unable to read headers").clone();
+    bar.set_position(headers.position().unwrap().byte());
     let mut records = rdr.into_records();
 
     while let Some(record) = records.next().await {
@@ -61,6 +63,7 @@ async fn scrape_source_data(
             })
             .collect::<serde_json::Map<String, serde_json::Value>>()
             .into();
+        bar.set_position(record.position().unwrap().byte());
 
         if tx.broadcast(json.clone()).await.is_err() {
             error!("Failed to send message, will retry");
@@ -268,6 +271,12 @@ async fn main() {
     debug!("\nConfig: \n{:?}", config);
 
     let mut handles = Vec::new();
+    let m = MultiProgress::new();
+    let style = ProgressStyle::with_template(
+        "[{percent}%] {bar:100} {decimal_bytes:>10}/{decimal_total_bytes:10} {msg}",
+    )
+    .unwrap()
+    .progress_chars("##-");
 
     for (path, group) in &config
         .sources
@@ -281,8 +290,23 @@ async fn main() {
         let notify_reader = notify.clone();
 
         let (tx, rx) = async_broadcast::broadcast(100);
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .expect("Unable to read metadata");
+
+        let file_name = path
+            .clone()
+            .split('/')
+            .last()
+            .unwrap_or("unknown")
+            .to_string();
+        let bar = m
+            .add(ProgressBar::new(metadata.len()))
+            .with_message(file_name);
+        bar.set_style(style.clone());
+
         let scrape_handle = tokio::spawn(async move {
-            scrape_source_data(path, tx, notify_reader).await;
+            scrape_source_data(path, tx, notify_reader, bar).await;
         });
         handles.push(scrape_handle);
 
