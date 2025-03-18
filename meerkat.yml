@@ -55,7 +55,11 @@ sources:
         .id = record_id!("movie", [.movieId])
         .budget = to_int(.budget) ?? null
         .countries = split(.countries, "|") ?? []
-        .genres = split(.genres, "|") ?? []
+        if .genres == "(no genres listed)" {
+          .genres = []
+        } else {
+          .genres = split(.genres, "|") ?? []
+        }
         .imdbRating = to_float(.imdbRating) ?? null
         .imdbVotes = to_int(.imdbVotes) ?? null
         .languages = split(.languages, "|") ?? []
