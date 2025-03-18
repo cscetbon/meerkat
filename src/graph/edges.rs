@@ -65,6 +65,20 @@ impl EdgeProcessor {
         left_id: &Value,
         right_id: &Value,
     ) -> Result<(std::collections::HashMap<String, Value>, String), String> {
+        fn confirm_and_convert_id(value: &Value) -> Result<String, String> {
+            let (k, v) = value
+                .as_object()
+                .ok_or("ID should be an object")?
+                .iter()
+                .next()
+                .ok_or("ID should be a map of one element")?;
+            let value = match &v {
+                Value::Bytes(s) => String::from_utf8_lossy(s).to_string(),
+                _ => v.to_string(),
+            };
+            Ok(format!("{k}:{value}"))
+        }
+
         let mut action_content: HashMap<String, Value> = HashMap::new();
         let mut action_name = action.to_string();
 
@@ -94,7 +108,15 @@ impl EdgeProcessor {
                 return Err(format!("edge @{action_name} can't be found"));
             }
         } else {
-            action_content.insert("id".to_string(), format!("[{left_id}, {right_id}]").into());
+            let (key, val) = (
+                confirm_and_convert_id(left_id)?,
+                confirm_and_convert_id(right_id)?,
+            );
+            if key.contains("[") || val.contains("[") {
+                action_content.insert("id".to_string(), format!("`[{key}, {val}]`").into());
+            } else {
+                action_content.insert("id".to_string(), format!("[{key}, {val}]").into());
+            }
         }
         action_content.remove("_meerkat_");
         Ok((action_content, action_name))

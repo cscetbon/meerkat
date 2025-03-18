@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use surrealdb::RecordId;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Debug)]
 pub enum Event {
     Edge {
         id: RecordId,

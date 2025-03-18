@@ -2,10 +2,14 @@ use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
 use async_broadcast;
+use chrono::TimeZone;
 use dirs;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use log::{debug, error};
+use pattern::Event;
+use pattern::matching::Patch;
+use pattern::matching::pattern_matcher::PatternMatcher;
 use std::collections::HashMap;
 use std::sync::{
     Arc,
@@ -83,6 +87,7 @@ async fn load_data(
     source_code: &str,
     filter_condition: Option<&str>,
     db: Surreal<Any>,
+    pattern_tx: async_broadcast::Sender<Event>,
 ) {
     let mut compiled_program = match ingest::CompiledProgram::new(source_code, filter_condition) {
         Ok(program) => program,
@@ -111,23 +116,25 @@ async fn load_data(
                 debug!("Message resolved successfully: {:?}", resolved_message);
                 if let Some(graph_data) = resolved_message.get("_meerkat_") {
                     process_vertices(graph_data, &db).await;
-                    process_edges(graph_data, &db).await;
+                    process_edges(graph_data, &db, &pattern_tx).await;
                 }
             }
             Err(err) => error!("{err}"),
         }
     }
-    debug!("Ending load_data process")
+    debug!("Ending load_data process");
+    println!("Close patttern_tx");
+    pattern_tx.close();
 }
 
-fn enrich_with_timestamp(content: &mut serde_json::Value) {
+fn handle_timestamp(content: &mut serde_json::Value) {
     if let serde_json::Value::Object(ref mut map) = *content {
-        if !map.contains_key("timestamp") {
-            map.insert(
-                "timestamp".to_string(),
-                chrono::Utc::now().to_rfc3339().into(),
-            );
-        }
+        let datetime = map
+            .get("timestamp")
+            .and_then(|t| t.as_i64())
+            .map(|t| chrono::Utc.timestamp_opt(t, 0).unwrap())
+            .unwrap_or_else(chrono::Utc::now);
+        map.insert("timestamp".to_string(), datetime.to_rfc3339().into());
     }
 }
 
@@ -137,7 +144,7 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
         for vertex in vertices {
             let vertex_id = get_node_id(vertex, "id".to_string());
             let mut content = vertex.get("content").unwrap().clone();
-            enrich_with_timestamp(&mut content);
+            handle_timestamp(&mut content);
             debug!("Upserting Vertex {} with content {}", vertex_id, content);
             let output: Result<surrealdb::Value, surrealdb::Error> =
                 db.upsert(Resource::from(&vertex_id)).merge(content).await;
@@ -153,7 +160,16 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     }
 }
 
-async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
+async fn process_edges(
+    graph_data: &serde_json::Value,
+    db: &Surreal<Any>,
+    pattern_tx: &async_broadcast::Sender<Event>,
+) {
+    fn is_patch_empty(result: &mut surrealdb::Response) -> bool {
+        let v: Vec<Vec<Patch>> = result.take(0).unwrap();
+        v.is_empty() || v[0].is_empty()
+    }
+
     if let Some(edges) = graph_data.get("edges") {
         for edge in edges.as_array().unwrap() {
             debug!("Edge: {:?}", edge);
@@ -162,13 +178,49 @@ async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             let name = edge.get("name").unwrap().as_str().unwrap();
             let direction = edge.get("direction").unwrap().as_str().unwrap();
             let mut content = edge.get("content").unwrap().clone();
-            enrich_with_timestamp(&mut content);
+            handle_timestamp(&mut content);
+            let timestamp = content.get("timestamp").unwrap().as_str().unwrap();
             debug!("Upserting Edge {} with content {}", name, content);
-            let query = format!("RELATE {from}{direction}{name}{direction}{to} CONTENT {content}",);
+            let relation = format!("{from}{direction}{name}{direction}{to}");
+            let query = format!("RELATE {relation} CONTENT {content} RETURN DIFF");
             debug!("Query: {}", query);
+
             match db.query(&query).await {
-                Ok(_) => {
-                    debug!("Edge created successfully: {}{}{}", from, direction, to)
+                Ok(mut result) => {
+                    if is_patch_empty(&mut result) {
+                        return;
+                    }
+                    debug!("Edge created successfully: {relation}");
+                    let id = match name.contains(':') {
+                        true => name.to_string(),
+                        false => format!(
+                            "{}:{}",
+                            name,
+                            content.get("id").and_then(|v| v.as_str()).unwrap()
+                        ),
+                    };
+                    dbg!(&id);
+                    let json = Event::Edge {
+                        id: id.parse().unwrap(),
+                        r#in: from,
+                        out: to,
+                        timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)
+                            .unwrap()
+                            .with_timezone(&chrono::Utc),
+                    };
+                    dbg!(&json);
+                    println!("Broadcasting edge to pattern matchers");
+                    // if pattern_tx.broadcast(json.clone()).await.is_err() {
+                    //     println!("ERROR WHEN BROADCASTING MESSAGE");
+                    //     error!("Failed to send message {json:?}, will retry");
+                    //     let mut backoff = 1;
+                    //     while pattern_tx.try_broadcast(json.clone()).is_err() {
+                    //         error!("Failed to send message {json:?}");
+                    //         tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
+                    //         backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
+                    //     }
+                    // }
+                    println!("Message broadcasted successfully");
                 }
                 Err(err) => {
                     error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
@@ -188,7 +240,6 @@ fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
         .iter()
         .next()
         .expect("node ID map should have one element");
-    debug!("node ID {key}:{value}");
     let value = match &value {
         serde_json::Value::String(s) => format!("`{}`", s.clone()),
         _ => value.to_string(),
@@ -274,6 +325,38 @@ async fn main() {
     .unwrap()
     .progress_chars("##-");
 
+    for source in config.sources.iter() {
+        debug!("\nFilter: \n{:?}", source.format.filter);
+        debug!("\nLoad: \n{}", source.format.load);
+    }
+
+    let mut pattern_matchers = Vec::new();
+    for pattern in &config.patterns {
+        let input = &pattern.r#match;
+        debug!("\nPattern: \n{}", input);
+        pattern_matchers
+            .push(PatternMatcher::new(input, db.clone()).expect("Unable to compile pattern"));
+    }
+
+    let (pattern_tx, pattern_rx) = async_broadcast::broadcast(100);
+
+    for pattern_matcher in pattern_matchers {
+        let mut pattern_rx = pattern_rx.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok(event) = pattern_rx.recv().await {
+                println!("YO - Receive event {event:?}");
+                if let Some(records) = pattern_matcher.match_event(&event).await {
+                    println!("We got a matching record");
+                    dbg!(&records);
+                } else {
+                    //TODO to remove
+                    println!("No matching record found");
+                }
+            }
+        });
+        handles.push(handle);
+    }
+
     for (path, group) in &config
         .sources
         .iter()
@@ -313,6 +396,7 @@ async fn main() {
             let source_code = source.format.load.clone();
             let filter_condition = source.format.filter.clone();
             let db_clone = db.clone();
+            let pattern_tx = pattern_tx.clone();
 
             let load_handle = tokio::spawn(async move {
                 load_data(
@@ -322,20 +406,12 @@ async fn main() {
                     &source_code,
                     filter_condition.as_deref(),
                     db_clone,
+                    pattern_tx,
                 )
                 .await;
             });
             handles.push(load_handle);
         }
-    }
-
-    for source in config.sources.iter() {
-        debug!("\nFilter: \n{:?}", source.format.filter);
-        debug!("\nLoad: \n{}", source.format.load);
-    }
-
-    for pattern in &config.patterns {
-        debug!("\nPattern: \n{}", pattern.r#match);
     }
 
     for handle in handles {

@@ -1,6 +1,24 @@
+use chrono::{DateTime, Utc};
+use surrealdb::RecordId;
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct Patch {
+    pub value: Edge,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct Edge {
+    pub id: RecordId,
+    pub r#in: RecordId,
+    pub out: RecordId,
+    pub timestamp: DateTime<Utc>,
+}
+
 pub enum MatchType {
-    PreUpdate(chrono::DateTime<chrono::Utc>),
-    PostUpdate(chrono::DateTime<chrono::Utc>),
+    PreUpdate(DateTime<Utc>),
+    PostUpdate(DateTime<Utc>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

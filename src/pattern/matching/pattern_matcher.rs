@@ -21,7 +21,7 @@ pub struct PatternMatcher {
 }
 
 impl PatternMatcher {
-    fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
+    pub fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
         let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
         dbg!(&pattern_strs);
         dbg!(&action_strs);
@@ -295,11 +295,10 @@ impl PatternMatcher {
             p:person->directed->m:movie
         */
 
-        // Step 1: Match the event against the patterns to find the initial match
+        dbg!(&event);
         let mut aliases: HashMap<String, Value> = HashMap::new();
         let matched_index =
-            get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)
-                .expect("we should have a match");
+            get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)?;
 
         let Event::Edge {
             timestamp,
@@ -609,12 +608,12 @@ mod tests {
                 .unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
-                    /
-                        u:user->(has_rated where rating >= 4)->m:movie
-                        m:movie<-acted_in<-p:person
-                        p:person->directed->m
-                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
-                "#,
+                /
+                    u:user->(has_rated where rating >= 4)->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
             db,
         )
         .expect("Pattern matcher should be created");
@@ -678,12 +677,12 @@ mod tests {
 
         let pattern_matcher = PatternMatcher::new(
             r#"
-                    /
-                        u:user->(has_rated where rating >= 4)->m:movie
-                        m:movie<-acted_in<-p:person
-                        p:person->directed->m
-                    / -> m as movieId, m.title as movie, p as personId, p.name as actor
-                "#,
+                /
+                    u:user->(has_rated where rating >= 4)->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
             db,
         )
         .expect("Pattern matcher should be created");

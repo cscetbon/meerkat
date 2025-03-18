@@ -1,8 +1,5 @@
-use surrealdb::engine::any::connect;
-use surrealdb::engine::any::Any;
-
-use surrealdb::opt::auth::Root;
-use surrealdb::Surreal;
+use surrealdb::engine::any::{Any, connect};
+use surrealdb::{Surreal, opt::auth::Root};
 
 #[derive(Clone)]
 pub struct Database {
