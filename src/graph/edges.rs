@@ -108,15 +108,11 @@ impl EdgeProcessor {
                 return Err(format!("edge @{action_name} can't be found"));
             }
         } else {
-            let (key, val) = (
+            let (from, to) = (
                 confirm_and_convert_id(left_id)?,
                 confirm_and_convert_id(right_id)?,
             );
-            if key.contains("[") || val.contains("[") {
-                action_content.insert("id".to_string(), format!("`[{key}, {val}]`").into());
-            } else {
-                action_content.insert("id".to_string(), format!("[{key}, {val}]").into());
-            }
+            action_content.insert("id".to_string(), format!("[{from}, {to}]").into());
         }
         action_content.remove("_meerkat_");
         Ok((action_content, action_name))
