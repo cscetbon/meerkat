@@ -77,7 +77,8 @@ async fn scrape_source_data(
             }
         }
     }
-    debug!("Ending scrape_source_data process")
+    debug!("Ending scrape_source_data process");
+    tx.close();
 }
 
 async fn load_data(
@@ -210,16 +211,16 @@ async fn process_edges(
                     };
                     dbg!(&json);
                     println!("Broadcasting edge to pattern matchers");
-                    // if pattern_tx.broadcast(json.clone()).await.is_err() {
-                    //     println!("ERROR WHEN BROADCASTING MESSAGE");
-                    //     error!("Failed to send message {json:?}, will retry");
-                    //     let mut backoff = 1;
-                    //     while pattern_tx.try_broadcast(json.clone()).is_err() {
-                    //         error!("Failed to send message {json:?}");
-                    //         tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-                    //         backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
-                    //     }
-                    // }
+                    if pattern_tx.broadcast(json.clone()).await.is_err() {
+                        println!("ERROR WHEN BROADCASTING MESSAGE");
+                        error!("Failed to send message {json:?}, will retry");
+                        let mut backoff = 1;
+                        while pattern_tx.try_broadcast(json.clone()).is_err() {
+                            error!("Failed to send message {json:?}");
+                            tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
+                            backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
+                        }
+                    }
                     println!("Message broadcasted successfully");
                 }
                 Err(err) => {
@@ -344,7 +345,7 @@ async fn main() {
         let mut pattern_rx = pattern_rx.clone();
         let handle = tokio::spawn(async move {
             while let Ok(event) = pattern_rx.recv().await {
-                println!("YO - Receive event {event:?}");
+                println!("YO - Receive event from pattern_rx {event:?}");
                 if let Some(records) = pattern_matcher.match_event(&event).await {
                     println!("We got a matching record");
                     dbg!(&records);
