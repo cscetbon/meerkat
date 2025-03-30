@@ -78,7 +78,6 @@ async fn scrape_source_data(
         }
     }
     debug!("Ending scrape_source_data process");
-    tx.close();
 }
 
 async fn load_data(
@@ -124,7 +123,6 @@ async fn load_data(
         }
     }
     debug!("Ending load_data process");
-    pattern_tx.close();
 }
 
 fn handle_timestamp(content: &mut serde_json::Value) {
@@ -345,7 +343,7 @@ async fn main() {
             let mut pattern_rx = pattern_rx.clone();
             let handle = tokio::spawn(async move {
                 while let Ok(event) = pattern_rx.recv().await {
-                    println!("YO - Receive event from pattern_rx {event:?}");
+                    println!("Receive event from pattern_rx {event:?}");
                     if let Some(records) = pattern_matcher.match_event(&event).await {
                         println!("We got a matching record");
                         dbg!(&records);
