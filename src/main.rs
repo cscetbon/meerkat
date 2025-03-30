@@ -124,7 +124,6 @@ async fn load_data(
         }
     }
     debug!("Ending load_data process");
-    println!("Close patttern_tx");
     pattern_tx.close();
 }
 
@@ -339,79 +338,81 @@ async fn main() {
             .push(PatternMatcher::new(input, db.clone()).expect("Unable to compile pattern"));
     }
 
-    let (pattern_tx, pattern_rx) = async_broadcast::broadcast(100);
-
-    for pattern_matcher in pattern_matchers {
-        let mut pattern_rx = pattern_rx.clone();
-        let handle = tokio::spawn(async move {
-            while let Ok(event) = pattern_rx.recv().await {
-                println!("YO - Receive event from pattern_rx {event:?}");
-                if let Some(records) = pattern_matcher.match_event(&event).await {
-                    println!("We got a matching record");
-                    dbg!(&records);
-                } else {
-                    //TODO to remove
-                    println!("No matching record found");
-                }
-            }
-        });
-        handles.push(handle);
-    }
-
-    for (path, group) in &config
-        .sources
-        .iter()
-        .chunk_by(|source| resolve_path(&source.path, &variables))
     {
-        debug!("Path: {}", path);
-        let sources: Vec<_> = group.collect();
-        let counter = Arc::new(AtomicUsize::new(sources.len()));
-        let notify = Arc::new(Notify::new());
-        let notify_reader = notify.clone();
+        let (pattern_tx, pattern_rx) = async_broadcast::broadcast(100);
 
-        let (tx, rx) = async_broadcast::broadcast(100);
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .expect("Unable to read metadata");
-
-        let file_name = path
-            .clone()
-            .split('/')
-            .last()
-            .unwrap_or("unknown")
-            .to_string();
-        let bar = m
-            .add(ProgressBar::new(metadata.len()))
-            .with_message(file_name);
-        bar.set_style(style.clone());
-
-        let scrape_handle = tokio::spawn(async move {
-            scrape_source_data(path, tx, notify_reader, bar).await;
-        });
-        handles.push(scrape_handle);
-
-        for source in sources {
-            let rx = rx.clone();
-            let notify_loader = notify.clone();
-            let counter = counter.clone();
-            let source_code = source.format.load.clone();
-            let filter_condition = source.format.filter.clone();
-            let db_clone = db.clone();
-            let pattern_tx = pattern_tx.clone();
-
-            let load_handle = tokio::spawn(async move {
-                load_data(
-                    rx,
-                    notify_loader,
-                    counter,
-                    &source_code,
-                    filter_condition.as_deref(),
-                    db_clone,
-                    pattern_tx,
-                )
-                .await;
+        for pattern_matcher in pattern_matchers {
+            let mut pattern_rx = pattern_rx.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok(event) = pattern_rx.recv().await {
+                    println!("YO - Receive event from pattern_rx {event:?}");
+                    if let Some(records) = pattern_matcher.match_event(&event).await {
+                        println!("We got a matching record");
+                        dbg!(&records);
+                    } else {
+                        //TODO to remove
+                        println!("No matching record found");
+                    }
+                }
             });
-            handles.push(load_handle);
+            handles.push(handle);
+        }
+
+        for (path, group) in &config
+            .sources
+            .iter()
+            .chunk_by(|source| resolve_path(&source.path, &variables))
+        {
+            debug!("Path: {}", path);
+            let sources: Vec<_> = group.collect();
+            let counter = Arc::new(AtomicUsize::new(sources.len()));
+            let notify = Arc::new(Notify::new());
+            let notify_reader = notify.clone();
+
+            let (tx, rx) = async_broadcast::broadcast(100);
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .expect("Unable to read metadata");
+
+            let file_name = path
+                .clone()
+                .split('/')
+                .last()
+                .unwrap_or("unknown")
+                .to_string();
+            let bar = m
+                .add(ProgressBar::new(metadata.len()))
+                .with_message(file_name);
+            bar.set_style(style.clone());
+
+            let scrape_handle = tokio::spawn(async move {
+                scrape_source_data(path, tx, notify_reader, bar).await;
+            });
+            handles.push(scrape_handle);
+
+            for source in sources {
+                let rx = rx.clone();
+                let notify_loader = notify.clone();
+                let counter = counter.clone();
+                let source_code = source.format.load.clone();
+                let filter_condition = source.format.filter.clone();
+                let db_clone = db.clone();
+                let pattern_tx = pattern_tx.clone();
+
+                let load_handle = tokio::spawn(async move {
+                    load_data(
+                        rx,
+                        notify_loader,
+                        counter,
+                        &source_code,
+                        filter_condition.as_deref(),
+                        db_clone,
+                        pattern_tx,
+                    )
+                    .await;
+                });
+                handles.push(load_handle);
+            }
         }
     }
 
