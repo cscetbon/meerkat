@@ -212,8 +212,8 @@ async fn process_edges(
                         println!("ERROR WHEN BROADCASTING MESSAGE");
                         error!("Failed to send message {json:?}, will retry");
                         let mut backoff = 1;
-                        while pattern_tx.try_broadcast(json.clone()).is_err() {
-                            error!("Failed to send message {json:?}");
+                        while let Err(e) = pattern_tx.try_broadcast(json.clone()) {
+                            error!("Failed to send message {json:?}: {e}");
                             tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
                             backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
                         }
@@ -345,6 +345,7 @@ async fn main() {
                 while let Ok(event) = pattern_rx.recv().await {
                     println!("Receive event from pattern_rx {event:?}");
                     if let Some(records) = pattern_matcher.match_event(&event).await {
+                        //TODO implement logic to handle actions
                         println!("We got a matching record");
                         dbg!(&records);
                     } else {
@@ -352,6 +353,7 @@ async fn main() {
                         println!("No matching record found");
                     }
                 }
+                println!("Pattern matcher finished");
             });
             handles.push(handle);
         }

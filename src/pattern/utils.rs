@@ -165,8 +165,10 @@ pub fn get_matched_pattern_index_and_store_aliases(
     patterns: &[Pattern],
     aliases: &mut HashMap<String, Value>,
 ) -> Option<usize> {
+    dbg!(&patterns);
     match &event {
         Event::Edge { id, r#in, out, .. } => patterns.iter().position(|pattern| {
+            dbg!(pattern);
             let Pattern::Edge(edge_pattern) = pattern;
             if id.to_string().contains(&edge_pattern.edge) {
                 match edge_pattern.direction {

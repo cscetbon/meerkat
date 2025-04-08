@@ -329,12 +329,17 @@ impl PatternMatcher {
             )
             .await?;
 
-        if pre_update_matches.is_none() {
-            return Some(calculate_full_paths(&post_update_matches, &source));
-        }
+        let new_matches;
 
-        let new_matches = find_new_elements(&pre_update_matches.unwrap(), &post_update_matches);
-        return Some(calculate_full_paths(&new_matches, &source));
+        if pre_update_matches.is_none() {
+            new_matches = post_update_matches;
+        } else {
+            new_matches = find_new_elements(&pre_update_matches.unwrap(), &post_update_matches);
+        }
+        if new_matches.is_empty() {
+            return None;
+        }
+        Some(calculate_full_paths(&new_matches, &source))
     }
 
     pub fn adjust_pattern_directions(
