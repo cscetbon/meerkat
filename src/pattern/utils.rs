@@ -171,36 +171,38 @@ pub fn get_matched_pattern_index_and_store_aliases(
             dbg!(pattern);
             let Pattern::Edge(edge_pattern) = pattern;
             if id.to_string().contains(&edge_pattern.edge) {
-                match edge_pattern.direction {
-                    Direction::Right => {
-                        if r#in.table() == edge_pattern.v1_table
-                            && out.table() == edge_pattern.v2_table
-                        {
-                            if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
-                                aliases.insert(v1_alias.clone(), r#in.clone().into());
-                            }
-                            if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
-                                aliases.insert(v2_alias.clone(), out.clone().into());
-                            }
-                            return true;
+                let (expected_in_table, expected_out_table, alias_in, alias_out) =
+                    match edge_pattern.direction {
+                        Direction::Right => {
+                            dbg!("Right direction found");
+                            (
+                                edge_pattern.v1_table.clone(),
+                                edge_pattern.v2_table.clone(),
+                                &edge_pattern.v1_alias_info.alias,
+                                &edge_pattern.v2_alias_info.alias,
+                            )
                         }
-                    }
-                    Direction::Left => {
-                        if r#in.table() == edge_pattern.v2_table
-                            && out.table() == edge_pattern.v1_table
-                        {
-                            {
-                                if let Some(v2_alias) = &edge_pattern.v2_alias_info.alias {
-                                    aliases.insert(v2_alias.clone(), r#in.clone().into());
-                                }
-                                if let Some(v1_alias) = &edge_pattern.v1_alias_info.alias {
-                                    aliases.insert(v1_alias.clone(), out.clone().into());
-                                }
-                                return true;
-                            }
+                        Direction::Left => {
+                            dbg!("Left direction found");
+                            (
+                                edge_pattern.v2_table.clone(),
+                                edge_pattern.v1_table.clone(),
+                                &edge_pattern.v2_alias_info.alias,
+                                &edge_pattern.v1_alias_info.alias,
+                            )
                         }
+                    };
+
+                if r#in.table() == expected_in_table && out.table() == expected_out_table {
+                    if let Some(alias) = alias_in {
+                        aliases.insert(alias.clone(), r#in.clone().into());
                     }
+                    if let Some(alias) = alias_out {
+                        aliases.insert(alias.clone(), out.clone().into());
+                    }
+                    return true;
                 }
+                return false;
             }
             false
         }),
