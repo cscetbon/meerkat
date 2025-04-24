@@ -64,21 +64,7 @@ impl EdgeProcessor {
         action: &str,
         left_id: &Value,
         right_id: &Value,
-    ) -> Result<(std::collections::HashMap<String, Value>, String), String> {
-        fn confirm_and_convert_id(value: &Value) -> Result<String, String> {
-            let (k, v) = value
-                .as_object()
-                .ok_or("ID should be an object")?
-                .iter()
-                .next()
-                .ok_or("ID should be a map of one element")?;
-            let value = match &v {
-                Value::Bytes(s) => String::from_utf8_lossy(s).to_string(),
-                _ => v.to_string(),
-            };
-            Ok(format!("{k}:{value}"))
-        }
-
+    ) -> Result<std::collections::HashMap<String, Value>, String> {
         let mut action_content: HashMap<String, Value> = HashMap::new();
         let mut action_name = action.to_string();
 
@@ -92,14 +78,7 @@ impl EdgeProcessor {
             };
 
             if let Value::Object(content) = action_value {
-                if let Some(id_value) = content.get("id") {
-                    if action_name.is_empty() {
-                        if let Value::Object(map) = id_value {
-                            if let Some((key, val)) = map.iter().next() {
-                                action_name = format!("{key}:{val}").to_string();
-                            }
-                        }
-                    }
+                if let Some(Value::Bytes(_)) = content.get("id") {
                     action_content = remove_sub_objects(content);
                 } else {
                     return Err(format!("edge @{action_name} does not have an id"));
@@ -108,14 +87,20 @@ impl EdgeProcessor {
                 return Err(format!("edge @{action_name} can't be found"));
             }
         } else {
-            let (from, to) = (
-                confirm_and_convert_id(left_id)?,
-                confirm_and_convert_id(right_id)?,
+            action_content.insert(
+                "id".to_string(),
+                Value::Object(
+                    [(
+                        KeyString::from(action_name.clone()),
+                        Value::Array(vec![left_id.clone(), right_id.clone()]),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
             );
-            action_content.insert("id".to_string(), format!("[{from}, {to}]").into());
         }
         action_content.remove("_meerkat_");
-        Ok((action_content, action_name))
+        Ok(action_content)
     }
 
     fn create_edges(value: Value, ctx: &mut Context) -> Resolved {
@@ -134,12 +119,11 @@ impl EdgeProcessor {
             let relate_edge = RelateEdge::parse(&edge)?;
             let left_id = Self::get_vertex_id(&root, &relate_edge.left)?;
             let right_id = Self::get_vertex_id(&root, &relate_edge.right)?;
-            let (action_content, action_name) =
+            let action_content =
                 Self::get_action_content(&root, &relate_edge.action, &left_id, &right_id)?;
             let e = serde_json::json!({
                 "from": left_id,
                 "to": right_id,
-                "name": action_name,
                 "direction": if edge.contains("<-") { "<-" } else { "->" },
                 "content": action_content,
             });

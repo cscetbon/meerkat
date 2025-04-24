@@ -1,6 +1,7 @@
 use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
+use crate::utils::get_node_id;
 use async_broadcast;
 use chrono::TimeZone;
 use dirs;
@@ -15,9 +16,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
-use surrealdb::{RecordId, Surreal};
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 
@@ -140,7 +141,7 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(vertices) = graph_data.get("vertices") {
         let vertices = vertices.as_array().unwrap();
         for vertex in vertices {
-            let vertex_id = get_node_id(vertex, "id".to_string());
+            let vertex_id = get_node_id(vertex, "id");
             let mut content = vertex.get("content").unwrap().clone();
             handle_timestamp(&mut content);
             debug!("Upserting Vertex {} with content {}", vertex_id, content);
@@ -171,15 +172,18 @@ async fn process_edges(
     if let Some(edges) = graph_data.get("edges") {
         for edge in edges.as_array().unwrap() {
             debug!("Edge: {:?}", edge);
-            let from = get_node_id(edge, "from".to_string());
-            let to = get_node_id(edge, "to".to_string());
-            let name = edge.get("name").unwrap().as_str().unwrap();
+            let from = get_node_id(edge, "from");
+            let to = get_node_id(edge, "to");
+            let id = get_node_id(edge.get("content").unwrap(), "id");
             let direction = edge.get("direction").unwrap().as_str().unwrap();
             let mut content = edge.get("content").unwrap().clone();
             handle_timestamp(&mut content);
+            if let serde_json::Value::Object(ref mut map) = content {
+                map.remove("id");
+            }
             let timestamp = content.get("timestamp").unwrap().as_str().unwrap();
-            debug!("Upserting Edge {} with content {}", name, content);
-            let relation = format!("{from}{direction}{name}{direction}{to}");
+            debug!("Upserting Edge {} with content {}", id, content);
+            let relation = format!("{from}{direction}{id}{direction}{to}");
             let query = format!("RELATE {relation} CONTENT {content} RETURN DIFF");
             debug!("Query: {}", query);
 
@@ -189,17 +193,9 @@ async fn process_edges(
                         return;
                     }
                     debug!("Edge created successfully: {relation}");
-                    let id = match name.contains(':') {
-                        true => name.to_string(),
-                        false => format!(
-                            "{}:{}",
-                            name,
-                            content.get("id").and_then(|v| v.as_str()).unwrap()
-                        ),
-                    };
-                    dbg!(&id);
+
                     let json = Event::Edge {
-                        id: id.parse().unwrap(),
+                        id,
                         r#in: from,
                         out: to,
                         timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)
@@ -226,27 +222,6 @@ async fn process_edges(
             }
         }
     }
-}
-
-fn get_node_id(node: &serde_json::Value, field: String) -> RecordId {
-    let node_id = node.get(field).unwrap();
-    let node_id_map = node_id
-        .as_object()
-        .expect("node ID should be a map with one element");
-    debug!("Node ID map: {:?}", node_id_map);
-    let (key, value) = node_id_map
-        .iter()
-        .next()
-        .expect("node ID map should have one element");
-    let value = match &value {
-        serde_json::Value::String(s) => format!("`{}`", s.clone()),
-        _ => value.to_string(),
-    };
-    let node_id: RecordId = format!("{key}:{value}")
-        .parse()
-        .expect("couldn't parse RecordId");
-    debug!("RecordId: {:?}", node_id);
-    node_id
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
@@ -341,19 +316,71 @@ async fn main() {
 
         for pattern_matcher in pattern_matchers {
             let mut pattern_rx = pattern_rx.clone();
-            let handle = tokio::spawn(async move {
-                while let Ok(event) = pattern_rx.recv().await {
-                    println!("Receive event from pattern_rx {event:?}");
-                    if let Some(records) = pattern_matcher.match_event(&event).await {
-                        //TODO implement logic to handle actions
-                        println!("We got a matching record");
-                        dbg!(&records);
-                    } else {
-                        //TODO to remove
-                        println!("No matching record found");
+
+            let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<Event>(100); // Retry queue for this pattern matcher
+
+            let process_event = {
+                let db = db.clone();
+                move |event: Event,
+                      retry_tx: tokio::sync::mpsc::Sender<_>,
+                      pattern_matcher: Arc<PatternMatcher>| {
+                    let db = db.clone();
+                    async move {
+                        println!("Processing event: {event:?}");
+                        // Check condition to decide whether to retry
+                        match event.vertices_exist(&db).await {
+                            Ok(vertices_exist) if !vertices_exist => {
+                                println!("Vertices do not exist, retrying later...");
+                                if let Err(e) = retry_tx.send(event).await {
+                                    eprintln!("Failed to send event to retry queue: {e}");
+                                }
+                                return; // Skip further processing for this event
+                            }
+                            Err(err) => {
+                                eprintln!("Error checking if vertices exist: {err}");
+                                if let Err(e) = retry_tx.send(event).await {
+                                    eprintln!("Failed to send event to retry queue: {e}");
+                                }
+                                return; // Skip further processing for this event
+                            }
+                            _ => {}
+                        }
+
+                        if let Some(records) = pattern_matcher.match_event(&event).await {
+                            // Handle matching records
+                            println!("We got a matching record");
+                            dbg!(&records);
+                        } else {
+                            // Log or handle no match case
+                            println!("No matching record found");
+                        }
                     }
                 }
-                println!("Pattern matcher finished");
+            };
+
+            let pattern_matcher = Arc::new(pattern_matcher);
+
+            // Spawn a task to process the retry queue for this pattern matcher
+            tokio::spawn({
+                let retry_tx = retry_tx.clone();
+                let pattern_matcher = pattern_matcher.clone();
+                let process_event = process_event.clone();
+                async move {
+                    while let Some(event) = retry_rx.recv().await {
+                        process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
+                    }
+                }
+            });
+
+            let handle = tokio::spawn({
+                let pattern_matcher = pattern_matcher.clone();
+                let process_event = process_event.clone();
+                async move {
+                    while let Ok(event) = pattern_rx.recv().await {
+                        process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
+                    }
+                    println!("Pattern matcher finished");
+                }
             });
             handles.push(handle);
         }

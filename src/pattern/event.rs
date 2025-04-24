@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use surrealdb::RecordId;
+use surrealdb::{Error, RecordId};
 
 #[derive(Deserialize, Clone, Debug)]
 pub enum Event {
