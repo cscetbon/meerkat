@@ -603,14 +603,14 @@ mod tests {
         let timestamp: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z".parse().unwrap();
         //TODO remove <datetime> when https://github.com/surrealdb/surrealdb/issues/2454 is fixed
         db.query("CREATE user:1, movie:1, person:10")
-                .query(
-                    r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp}"#,
-                )
-                .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp}"#)
-                .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp}"#)
-                .bind(("timestamp", timestamp))
-                .await
-                .unwrap();
+            .query(
+                r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp}"#,
+            )
+            .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp}"#)
+            .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp}"#)
+            .bind(("timestamp", timestamp))
+            .await
+            .unwrap();
         let pattern_matcher = PatternMatcher::new(
             r#"
                 /
@@ -670,15 +670,15 @@ mod tests {
         let timestamp2: chrono::DateTime<chrono::Utc> = "2025-01-20T01:12:50.000Z".parse().unwrap();
         //TODO remove <datetime> when https://github.com/surrealdb/surrealdb/issues/2454 is fixed
         db.query("CREATE user:1, movie:1, person:10")
-                .query(
-                    r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp1}"#,
-                )
-                .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp1}"#)
-                .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp2}"#)
-                .bind(("timestamp1", timestamp1))
-                .bind(("timestamp2", timestamp2))
-                .await
-                .unwrap();
+            .query(
+                r#"RELATE user:1->has_rated->movie:1 CONTENT {rating: 5, timestamp: <datetime>$timestamp1}"#,
+            )
+            .query(r#"RELATE person:10->acted_in->movie:1 CONTENT {timestamp: <datetime>$timestamp1}"#)
+            .query(r#"RELATE movie:1<-directed<-person:10 CONTENT {timestamp: <datetime>$timestamp2}"#)
+            .bind(("timestamp1", timestamp1))
+            .bind(("timestamp2", timestamp2))
+            .await
+            .unwrap();
 
         let pattern_matcher = PatternMatcher::new(
             r#"
