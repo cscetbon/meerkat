@@ -276,7 +276,7 @@ impl PatternMatcher {
     }
 
     pub async fn match_event(&self, event: &Event) -> Option<Vec<HashMap<RecordId, RecordId>>> {
-        // Events are received by live query or other process
+        // Events are received for edges by live query or other process
 
         /*
             # Example of an event for an edge
