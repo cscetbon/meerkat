@@ -7,7 +7,6 @@ use chrono::TimeZone;
 use dirs;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
-use log::{debug, error};
 use pattern::Event;
 use pattern::matching::Patch;
 use pattern::matching::pattern_matcher::PatternMatcher;
@@ -21,6 +20,7 @@ use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
+use tracing::{debug, error};
 
 mod cli;
 mod database;
@@ -202,7 +202,7 @@ async fn process_edges(
                             .unwrap()
                             .with_timezone(&chrono::Utc),
                     };
-                    dbg!(&json);
+                    debug!(?json);
                     println!("Broadcasting edge to pattern matchers");
                     if pattern_tx.broadcast(json.clone()).await.is_err() {
                         println!("ERROR WHEN BROADCASTING MESSAGE");
@@ -241,7 +241,7 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
 
 #[tokio::main]
 async fn main() {
-    env_logger::init();
+    tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
     if cli.config.is_empty() {
@@ -326,33 +326,36 @@ async fn main() {
                       pattern_matcher: Arc<PatternMatcher>| {
                     let db = db.clone();
                     async move {
-                        println!("Processing event: {event:?}");
+                        debug!("Processing event: {event:?}");
                         // Check condition to decide whether to retry
+                        // Check if vertices exist before processing
                         match event.vertices_exist(&db).await {
                             Ok(vertices_exist) if !vertices_exist => {
-                                println!("Vertices do not exist, retrying later...");
+                                debug!("Vertices do not exist, retrying later...");
                                 if let Err(e) = retry_tx.send(event).await {
-                                    eprintln!("Failed to send event to retry queue: {e}");
+                                    error!("Failed to send event to retry queue: {e}");
                                 }
                                 return; // Skip further processing for this event
                             }
                             Err(err) => {
-                                eprintln!("Error checking if vertices exist: {err}");
+                                error!("Error checking if vertices exist: {err}");
                                 if let Err(e) = retry_tx.send(event).await {
-                                    eprintln!("Failed to send event to retry queue: {e}");
+                                    error!("Failed to send event to retry queue: {e}");
                                 }
                                 return; // Skip further processing for this event
                             }
-                            _ => {}
+                            _ => {} // Vertices exist, continue processing
                         }
 
                         if let Some(records) = pattern_matcher.match_event(&event).await {
                             // Handle matching records
-                            println!("We got a matching record");
-                            dbg!(&records);
+                            error!("We got a matching record");
+                            debug!(?records);
                         } else {
                             // Log or handle no match case
-                            println!("No matching record found");
+                            debug!(
+                                "No matching record found for this edge type - this is normal for edge types not in patterns"
+                            );
                         }
                     }
                 }

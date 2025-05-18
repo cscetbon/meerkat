@@ -30,6 +30,7 @@ impl PatternMatcher {
             if let Some(captures) = edge_pattern_regex.captures(pattern_str.as_bytes())? {
                 let v1_alias = Self::get_capture(&captures, "v1_alias");
                 let v1_table = Self::get_capture(&captures, "v1_table").unwrap();
+
                 let edge = Self::get_capture(&captures, "edge").unwrap();
                 let conditions = Self::get_capture(&captures, "condition");
                 let direction = match Self::get_capture(&captures, "direction1").unwrap().as_str() {

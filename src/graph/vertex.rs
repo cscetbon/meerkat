@@ -1,6 +1,6 @@
 use crate::graph::utils::remove_sub_objects;
 use expression::Target;
-use log::debug;
+use tracing::debug;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,

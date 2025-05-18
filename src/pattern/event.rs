@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use surrealdb::{Error, RecordId};
+use tracing::debug;
 
 #[derive(Deserialize, Clone, Debug)]
 pub enum Event {
@@ -19,14 +20,12 @@ impl Event {
         let Event::Edge { id, .. } = self;
 
         let query = format!("SELECT * FROM type::table(record::table({id}))");
-        dbg!(&query);
-        let result = db.query(query).await?;
-        dbg!(&result);
+        let result = db.query(query.clone()).await?;
+        debug!(?query, ?result);
 
         let query = format!(r#"array::all({id}.id.*.*)"#);
-        dbg!(&query);
-        let mut result = db.query(query).await?;
-        dbg!(&result);
+        let mut result = db.query(query.clone()).await?;
+        debug!(?query, ?result);
         Ok(result.take::<Option<bool>>(0)?.unwrap_or(false))
     }
 }

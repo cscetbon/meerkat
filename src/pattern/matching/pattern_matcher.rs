@@ -8,11 +8,12 @@ use crate::pattern::utils::{
 };
 use crate::pattern::{action::ActionPattern, output::OutputMapping};
 use crate::utils::get_relations;
-use log::{debug, warn};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use surrealdb::{RecordId, Surreal, engine::any::Any};
+use tracing::{debug, instrument, warn};
 
+#[derive(Debug)]
 pub struct PatternMatcher {
     patterns: Vec<Pattern>,
     actions: Vec<ActionPattern>,
@@ -23,9 +24,7 @@ pub struct PatternMatcher {
 impl PatternMatcher {
     pub fn new(input: &str, db: Surreal<Any>) -> Result<Self, Box<dyn Error>> {
         let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
-        dbg!(&pattern_strs);
-        dbg!(&action_strs);
-        dbg!(&output_strs);
+        debug!(?pattern_strs, ?action_strs, ?output_strs);
         let mut relations_in_pattern_strs = Vec::new();
         for pattern_str in pattern_strs.iter() {
             relations_in_pattern_strs.extend(get_relations(pattern_str.clone())?);
@@ -64,7 +63,7 @@ impl PatternMatcher {
             return None;
         }
         debug!("matched_index: {:?}", matched_index);
-        dbg!(&matched_index);
+        debug!(?matched_index);
         let mut aliases = aliases.clone();
         let mut relations = relations.clone();
         if relations.len() != 1 {
@@ -96,14 +95,13 @@ impl PatternMatcher {
                 matched_pattern.v2_table,
                 aliases.get(matched_pattern.v2_alias_info.alias.as_ref()?)?,
             );
-            dbg!(&query);
             let mut result = self
                 .db
-                .query(query)
+                .query(query.clone())
                 .bind(("timestamp", timestamp))
                 .await
                 .ok()?;
-            dbg!(&result);
+            debug!(?query, ?result);
             if !result.take::<Option<bool>>(0).ok()?.unwrap_or(false) {
                 return None;
             }
@@ -123,9 +121,10 @@ impl PatternMatcher {
                 return None;
             }
             no_more_work = true;
+            debug!("BEFORE adjust_pattern_directions, patterns: {:?}", patterns);
             // sort patterns based on known aliases. if an alias is known then we would at least have v1 set
             patterns = Self::adjust_pattern_directions(&patterns, &aliases);
-            dbg!(&patterns);
+            debug!("AFTER adjust_pattern_directions {:?}", patterns);
 
             let mut remaining_patterns = Vec::new();
             let mut collected_aliases = HashMap::new();
@@ -163,7 +162,7 @@ impl PatternMatcher {
                         let query = self.db.query(query_string).bind(("timestamp", timestamp));
 
                         if !is_valid(query).await? {
-                            dbg!(format!("(v1({v1}), v2({v2})) is not valid"));
+                            debug!(v1 = ?v1, v2 = ?v2, "is not valid");
                             return None;
                         }
                         no_more_work = false; // not sure we need it here
@@ -188,7 +187,7 @@ impl PatternMatcher {
             patterns = remaining_patterns;
             for (key, group) in grouped_patterns {
                 debug!("grouped_patterns");
-                dbg!(&key);
+                debug!(?key);
                 let (v1_alias, v2_alias_info, v2_table) = key;
                 let v1 = get_alias_value_from_cache(&aliases, v1_alias.clone());
 
@@ -206,7 +205,7 @@ impl PatternMatcher {
                             })
                             .collect();
 
-                        dbg!(&queries);
+                        debug!(?queries);
 
                         let mut result = self
                             .db
@@ -215,16 +214,16 @@ impl PatternMatcher {
                             .await
                             .ok()?;
 
-                        dbg!(&result);
+                        debug!(?result);
 
                         let record_ids: Vec<RecordId> = result.take(0).ok()?;
-                        dbg!(&record_ids);
+                        debug!(?record_ids);
                         if record_ids.is_empty() {
-                            dbg!(format!("(v1({v1}), v2({v2_alias})) can't find a match"));
+                            debug!("(v1({v1}), v2({v2_alias})) can't find a match");
                             return None;
                         }
-                        dbg!(&record_ids);
-                        dbg!(&relations);
+                        debug!(?record_ids);
+                        debug!(?relations);
                         // TODO: should we ensure we don't have duplicates ? I don't think so
                         relations
                             .entry(v1.clone().to_string().parse().unwrap())
@@ -234,7 +233,7 @@ impl PatternMatcher {
                                     .iter()
                                     .map(|v| v.clone().to_string().parse().unwrap()),
                             );
-                        dbg!(&relations);
+                        debug!(?relations);
 
                         let entry = collected_aliases
                             .entry(v2_alias.clone())
@@ -258,7 +257,7 @@ impl PatternMatcher {
                             let query = self.db.query(query_string).bind(("timestamp", timestamp));
 
                             if !is_valid(query).await? {
-                                dbg!(format!("(v1{v1}, None) is not valid"));
+                                debug!(v1 = ?v1, v2 = v2_alias_info, "is not valid");
                                 return None;
                             }
                         }
@@ -270,11 +269,12 @@ impl PatternMatcher {
                     .into_iter()
                     .map(|(k, v)| (k, Value::Multiple(v))),
             );
-            dbg!(&aliases);
+            debug!(?aliases);
         }
         return Some(relations);
     }
 
+    #[instrument]
     pub async fn match_event(&self, event: &Event) -> Option<Vec<HashMap<RecordId, RecordId>>> {
         // Events are received for edges by live query or other process
 
@@ -295,10 +295,11 @@ impl PatternMatcher {
             p:person->directed->m:movie
         */
 
-        dbg!(&event);
+        debug!(?event);
         let mut aliases: HashMap<String, Value> = HashMap::new();
         let matched_index =
             get_matched_pattern_index_and_store_aliases(&event, &self.patterns, &mut aliases)?;
+        debug!(?matched_index);
 
         let Event::Edge {
             timestamp,
@@ -320,6 +321,9 @@ impl PatternMatcher {
                 matched_index,
             )
             .await;
+
+        debug!(?pre_update_matches);
+
         let post_update_matches = self
             .match_edges(
                 aliases.clone(),
@@ -328,6 +332,8 @@ impl PatternMatcher {
                 matched_index,
             )
             .await?;
+
+        debug!(?post_update_matches);
 
         let new_matches;
 

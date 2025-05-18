@@ -1,7 +1,7 @@
-use log::debug;
 use regex::Regex;
 use std::sync::LazyLock;
 use surrealdb::RecordId;
+use tracing::debug;
 
 static RE_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"->|<-").unwrap());
 

@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use surrealdb::RecordId;
+use tracing::debug;
 
 use super::{
     event::Event,
@@ -165,16 +166,25 @@ pub fn get_matched_pattern_index_and_store_aliases(
     patterns: &[Pattern],
     aliases: &mut HashMap<String, Value>,
 ) -> Option<usize> {
-    dbg!(&patterns);
+    debug!(?event);
+    debug!(?patterns);
     match &event {
-        Event::Edge { id, r#in, out, .. } => patterns.iter().position(|pattern| {
-            dbg!(pattern);
-            let Pattern::Edge(edge_pattern) = pattern;
-            if id.to_string().contains(&edge_pattern.edge) {
+        Event::Edge { id, r#in, out, .. } => {
+            // Get the edge type from the ID rather than the whole ID string
+            let edge_type = id.table();
+            debug!("Edge type from ID: {}", edge_type);
+
+            patterns.iter().position(|pattern| {
+                let Pattern::Edge(edge_pattern) = pattern;
+                debug!(?r#in, ?out, ?id, ?pattern, ?edge_pattern);
+
+                if edge_type != edge_pattern.edge {
+                    return false;
+                }
                 let (expected_in_table, expected_out_table, alias_in, alias_out) =
                     match edge_pattern.direction {
                         Direction::Right => {
-                            dbg!("Right direction found");
+                            debug!("Right direction found");
                             (
                                 edge_pattern.v1_table.clone(),
                                 edge_pattern.v2_table.clone(),
@@ -183,7 +193,7 @@ pub fn get_matched_pattern_index_and_store_aliases(
                             )
                         }
                         Direction::Left => {
-                            dbg!("Left direction found");
+                            debug!("Left direction found");
                             (
                                 edge_pattern.v2_table.clone(),
                                 edge_pattern.v1_table.clone(),
@@ -193,6 +203,12 @@ pub fn get_matched_pattern_index_and_store_aliases(
                         }
                     };
 
+                debug!(
+                    ?expected_in_table,
+                    ?expected_out_table,
+                    ?alias_in,
+                    ?alias_out
+                );
                 if r#in.table() == expected_in_table && out.table() == expected_out_table {
                     if let Some(alias) = alias_in {
                         aliases.insert(alias.clone(), r#in.clone().into());
@@ -203,8 +219,7 @@ pub fn get_matched_pattern_index_and_store_aliases(
                     return true;
                 }
                 return false;
-            }
-            false
-        }),
+            })
+        }
     }
 }

@@ -1,9 +1,9 @@
 use crate::graph::utils::remove_sub_objects;
 use crate::utils::get_relations;
-use log::debug;
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use tracing::debug;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,

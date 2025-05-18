@@ -1,4 +1,4 @@
-use log::debug;
+use tracing::debug;
 use vrl::{compiler::expression::Expr, prelude::*};
 
 fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> Resolved {

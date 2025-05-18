@@ -1,5 +1,5 @@
-use log::{debug, error, warn};
 use std::collections::BTreeMap;
+use tracing::{debug, error, warn};
 use vrl::compiler::runtime::{Runtime, Terminate};
 use vrl::compiler::{Function, Program, TargetValue, TimeZone, compile};
 use vrl::diagnostic::{Diagnostic, DiagnosticMessage, Formatter};
