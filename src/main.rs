@@ -387,16 +387,55 @@ async fn main() {
             let pattern_matcher = Arc::new(pattern_matcher);
 
             // Spawn a task to process the retry queue for this pattern matcher
-            tokio::spawn({
+            let handle = tokio::spawn({
                 let retry_tx = retry_tx.clone();
                 let pattern_matcher = pattern_matcher.clone();
                 let process_event = process_event.clone();
                 async move {
+                    const MAX_RETRIES_PER_EVENT: usize = 20; // Maximum retries per event
+                    const EVENT_TTL: std::time::Duration = std::time::Duration::from_secs(300); // TTL for events
+                    let mut retry_events: HashMap<String, (usize, std::time::Instant)> =
+                        HashMap::new(); // Track retries and timestamps
+
                     while let Some(event) = retry_rx.recv().await {
+                        let current_time = std::time::Instant::now();
+
+                        // Remove expired events from the retry list
+                        retry_events.retain(|_, (_, timestamp)| {
+                            current_time.duration_since(*timestamp) < EVENT_TTL
+                        });
+
+                        // Generate a unique identifier for the event
+                        let event_id = format!("{:?}", event);
+
+                        // Check if the event has already reached its retry limit
+                        let retry_count = retry_events
+                            .entry(event_id.clone())
+                            .or_insert((0, current_time))
+                            .0;
+
+                        if retry_count >= MAX_RETRIES_PER_EVENT {
+                            println!(
+                                "Event {:?} reached maximum retries ({}), skipping further processing",
+                                event, MAX_RETRIES_PER_EVENT
+                            );
+                            continue;
+                        }
+
+                        // Increment the retry counter and update the timestamp
+                        retry_events.get_mut(&event_id).map(|entry| {
+                            entry.0 += 1;
+                            entry.1 = current_time;
+                        });
+
+                        println!("Retry attempt #{} for event {:?}", retry_count + 1, event);
+                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
                         process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
+                        println!("Going to process next retry event or to stop right there");
                     }
                 }
             });
+            handles.push(handle);
 
             let handle = tokio::spawn({
                 let pattern_matcher = pattern_matcher.clone();
