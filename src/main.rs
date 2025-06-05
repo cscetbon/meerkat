@@ -19,6 +19,8 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
 use tokio::sync::Notify;
+use tokio_retry::Retry;
+use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
 use tracing::{debug, error};
 
@@ -137,24 +139,43 @@ fn handle_timestamp(content: &mut serde_json::Value) {
     }
 }
 
+async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
+    let vertex_id = get_node_id(vertex, "id");
+    let mut content = vertex.get("content").unwrap().clone();
+    handle_timestamp(&mut content);
+    debug!("Upserting Vertex {} with content {}", vertex_id, content);
+
+    let retry_strategy = ExponentialBackoff::from_millis(500)
+        .max_delay(std::time::Duration::from_secs(64))
+        .map(jitter) // Add jitter to avoid thundering herd problem
+        .take(10);
+
+    let result = Retry::spawn(retry_strategy, || async {
+        debug!(
+            "Attempting to upsert Vertex {} with content {}",
+            vertex_id, content
+        );
+        db.upsert(Resource::from(&vertex_id))
+            .merge(content.clone())
+            .await
+    })
+    .await;
+
+    match result {
+        Ok(_) => {
+            debug!("Vertex updated successfully: {}", vertex_id);
+        }
+        Err(err) => {
+            error!("Failed to update vertex '{}': {}", vertex_id, err);
+        }
+    }
+}
+
 async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(vertices) = graph_data.get("vertices") {
         let vertices = vertices.as_array().unwrap();
         for vertex in vertices {
-            let vertex_id = get_node_id(vertex, "id");
-            let mut content = vertex.get("content").unwrap().clone();
-            handle_timestamp(&mut content);
-            debug!("Upserting Vertex {} with content {}", vertex_id, content);
-            let output: Result<surrealdb::Value, surrealdb::Error> =
-                db.upsert(Resource::from(&vertex_id)).merge(content).await;
-            match output {
-                Ok(_) => {
-                    debug!("Vertex updated successfully: {}", vertex_id);
-                }
-                Err(err) => {
-                    error!("Failed to update vertex '{}': {}", vertex_id, err)
-                }
-            }
+            upsert_vertex(vertex, db).await;
         }
     }
 }
@@ -211,7 +232,7 @@ async fn process_edges(
                         while let Err(e) = pattern_tx.try_broadcast(json.clone()) {
                             error!("Failed to send message {json:?}: {e}");
                             tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-                            backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
+                            backoff = (backoff * 2).min(60); // Exponential backoff with a max of 60 seconds
                         }
                     }
                     println!("Message broadcasted successfully");
