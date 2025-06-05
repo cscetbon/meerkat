@@ -352,7 +352,7 @@ async fn main() {
                         // Check if vertices exist before processing
                         match event.vertices_exist(&db).await {
                             Ok(vertices_exist) if !vertices_exist => {
-                                debug!("Vertices do not exist, retrying later...");
+                                debug!("Vertices do not exist, retrying later... {:?}", event);
                                 if let Err(e) = retry_tx.send(event).await {
                                     error!("Failed to send event to retry queue: {e}");
                                 }
@@ -365,7 +365,9 @@ async fn main() {
                                 }
                                 return; // Skip further processing for this event
                             }
-                            _ => {} // Vertices exist, continue processing
+                            _ => {
+                                debug!("Vertices exist, no need to retry 🙌 {:?}", event);
+                            } // Vertices exist, continue processing
                         }
 
                         if let Some(records) = pattern_matcher.match_event(&event).await {
@@ -402,6 +404,7 @@ async fn main() {
                 async move {
                     while let Ok(event) = pattern_rx.recv().await {
                         process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
+                        println!("Go to next loop of process_event or end of matcher");
                     }
                     println!("Pattern matcher finished");
                 }
@@ -461,6 +464,7 @@ async fn main() {
                         pattern_tx,
                     )
                     .await;
+                    println!("Load data finished with source_code: {}", source_code);
                 });
                 handles.push(load_handle);
             }

@@ -19,6 +19,7 @@ impl Event {
     ) -> Result<bool, Error> {
         let Event::Edge { id, .. } = self;
 
+        // temporarily shows everything that is stored in corresponding table
         let query = format!("SELECT * FROM type::table(record::table({id}))");
         let result = db.query(query.clone()).await?;
         debug!(?query, ?result);
