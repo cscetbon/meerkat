@@ -336,114 +336,178 @@ async fn main() {
         let (pattern_tx, pattern_rx) = async_broadcast::broadcast(100);
 
         for pattern_matcher in pattern_matchers {
-            let mut pattern_rx = pattern_rx.clone();
-
-            let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<Event>(100); // Retry queue for this pattern matcher
+            let mut pattern_rx: async_broadcast::Receiver<Event> = pattern_rx.clone();
 
             let process_event = {
                 let db = db.clone();
-                move |event: Event,
-                      retry_tx: tokio::sync::mpsc::Sender<_>,
-                      pattern_matcher: Arc<PatternMatcher>| {
+                move |event: Event, pattern_matcher: Arc<PatternMatcher>| {
                     let db = db.clone();
                     async move {
                         debug!("Processing event: {event:?}");
                         // Check condition to decide whether to retry
                         // Check if vertices exist before processing
-                        match event.vertices_exist(&db).await {
+                        let vertices_check_result = match event.vertices_exist(&db).await {
                             Ok(vertices_exist) if !vertices_exist => {
                                 debug!("Vertices do not exist, retrying later... {:?}", event);
-                                if let Err(e) = retry_tx.send(event).await {
-                                    error!("Failed to send event to retry queue: {e}");
-                                }
-                                return; // Skip further processing for this event
+                                Some(format!("Vertices do not exist for event: {:?}", event))
                             }
                             Err(err) => {
                                 error!("Error checking if vertices exist: {err}");
-                                if let Err(e) = retry_tx.send(event).await {
-                                    error!("Failed to send event to retry queue: {e}");
-                                }
-                                return; // Skip further processing for this event
+                                Some(format!("Error checking vertices existence: {err}"))
                             }
                             _ => {
                                 debug!("Vertices exist, no need to retry 🙌 {:?}", event);
-                            } // Vertices exist, continue processing
+                                None // Vertices exist, continue processing
+                            }
+                        };
+
+                        if let Some(error_message) = vertices_check_result {
+                            debug!("Returning early due to error: {}", error_message);
+                            return Err(error_message);
                         }
 
                         if let Some(records) = pattern_matcher.match_event(&event).await {
-                            // Handle matching records
                             error!("We got a matching record");
                             debug!(?records);
                         } else {
-                            // Log or handle no match case
                             debug!(
                                 "No matching record found for this edge type - this is normal for edge types not in patterns"
                             );
                         }
+                        Ok(())
                     }
                 }
             };
 
             let pattern_matcher = Arc::new(pattern_matcher);
 
-            // Spawn a task to process the retry queue for this pattern matcher
+            // Spawn a single task to process events and handle retries using a VecDeque
             let handle = tokio::spawn({
-                let retry_tx = retry_tx.clone();
                 let pattern_matcher = pattern_matcher.clone();
                 let process_event = process_event.clone();
                 async move {
-                    const MAX_RETRIES_PER_EVENT: usize = 20; // Maximum retries per event
-                    const EVENT_TTL: std::time::Duration = std::time::Duration::from_secs(300); // TTL for events
-                    let mut retry_events: HashMap<String, (usize, std::time::Instant)> =
-                        HashMap::new(); // Track retries and timestamps
+                    use std::collections::VecDeque;
+                    let mut retry_queue: VecDeque<Event> = VecDeque::new();
 
-                    while let Some(event) = retry_rx.recv().await {
-                        let current_time = std::time::Instant::now();
-
-                        // Remove expired events from the retry list
-                        retry_events.retain(|_, (_, timestamp)| {
-                            current_time.duration_since(*timestamp) < EVENT_TTL
-                        });
-
-                        // Generate a unique identifier for the event
-                        let event_id = format!("{:?}", event);
-
-                        // Check if the event has already reached its retry limit
-                        let retry_count = retry_events
-                            .entry(event_id.clone())
-                            .or_insert((0, current_time))
-                            .0;
-
-                        if retry_count >= MAX_RETRIES_PER_EVENT {
-                            println!(
-                                "Event {:?} reached maximum retries ({}), skipping further processing",
-                                event, MAX_RETRIES_PER_EVENT
-                            );
-                            continue;
+                    // Define a function to drain the retry queue with a max retry count per event
+                    async fn drain_queue<F>(
+                        retry_queue: &mut std::collections::VecDeque<Event>,
+                        pattern_matcher: Arc<PatternMatcher>,
+                        process_event: &F,
+                    ) where
+                        F: Fn(
+                                Event,
+                                Arc<PatternMatcher>,
+                            ) -> std::pin::Pin<
+                                Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                            > + Sync,
+                    {
+                        if retry_queue.is_empty() {
+                            return;
                         }
-
-                        // Increment the retry counter and update the timestamp
-                        retry_events.get_mut(&event_id).map(|entry| {
-                            entry.0 += 1;
-                            entry.1 = current_time;
-                        });
-
-                        println!("Retry attempt #{} for event {:?}", retry_count + 1, event);
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                        process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
-                        println!("Going to process next retry event or to stop right there");
+                        let max_count = retry_queue.len() * 5;
+                        let mut retry_counts = 0;
+                        while let Some(event) = retry_queue.pop_front() {
+                            let event_clone = event.clone();
+                            if let Err(err) =
+                                process_event(event_clone, pattern_matcher.clone()).await
+                            {
+                                retry_counts += 1;
+                                error!(
+                                    "Error processing retry event: {}, retry count: {}. Moving it to the back of the queue",
+                                    err, retry_counts
+                                );
+                                retry_queue.push_back(event);
+                            }
+                            if retry_counts >= max_count {
+                                error!("Event failed after 5 retries, dropping from queue");
+                                break;
+                            }
+                        }
                     }
-                }
-            });
-            handles.push(handle);
 
-            let handle = tokio::spawn({
-                let pattern_matcher = pattern_matcher.clone();
-                let process_event = process_event.clone();
-                async move {
-                    while let Ok(event) = pattern_rx.recv().await {
-                        process_event(event, retry_tx.clone(), pattern_matcher.clone()).await;
-                        println!("Go to next loop of process_event or end of matcher");
+                    // Wrap process_event so it can be passed to drain_queue
+                    let process_event_boxed =
+                        |event: Event, pattern_matcher: Arc<PatternMatcher>| {
+                            Box::pin(process_event(event, pattern_matcher))
+                                as std::pin::Pin<
+                                    Box<
+                                        dyn std::future::Future<Output = Result<(), String>> + Send,
+                                    >,
+                                >
+                        };
+
+                    loop {
+                        // Always prioritize new events from the channel
+                        match pattern_rx.try_recv() {
+                            Ok(event) => {
+                                if let Err(err) =
+                                    process_event(event.clone(), pattern_matcher.clone()).await
+                                {
+                                    // Push failed event to the back (treated last)
+                                    retry_queue.push_back(event);
+                                    error!(
+                                        "Error processing event: {}, pushed to retry queue",
+                                        err
+                                    );
+                                }
+                            }
+                            Err(async_broadcast::TryRecvError::Empty) => {
+                                // No new event, so try to process retry queue (from the front, oldest first)
+                                if let Some(event) = retry_queue.pop_front() {
+                                    if let Err(err) =
+                                        process_event(event.clone(), pattern_matcher.clone()).await
+                                    {
+                                        // If still fails, push it to the back (treated last)
+                                        error!(
+                                            "Error processing retry event: {}, moving it to the back of the queue",
+                                            err
+                                        );
+                                        retry_queue.push_back(event);
+                                    }
+                                    continue;
+                                }
+                                // No events to process, block until a new event arrives
+                                match pattern_rx.recv().await {
+                                    Ok(event) => {
+                                        if let Err(err) =
+                                            process_event(event.clone(), pattern_matcher.clone())
+                                                .await
+                                        {
+                                            retry_queue.push_back(event);
+                                            error!(
+                                                "Error processing event: {}, pushed to retry queue",
+                                                err
+                                            );
+                                        }
+                                    }
+                                    Err(async_broadcast::RecvError::Closed) => {
+                                        drain_queue(
+                                            &mut retry_queue,
+                                            pattern_matcher.clone(),
+                                            &process_event_boxed,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Err(async_broadcast::RecvError::Overflowed(_)) => {
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(async_broadcast::TryRecvError::Closed) => {
+                                drain_queue(
+                                    &mut retry_queue,
+                                    pattern_matcher.clone(),
+                                    &process_event_boxed,
+                                )
+                                .await;
+                                break;
+                            }
+                            Err(async_broadcast::TryRecvError::Overflowed(_)) => {
+                                continue;
+                            }
+                        }
                     }
                     println!("Pattern matcher finished");
                 }
