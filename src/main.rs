@@ -375,7 +375,6 @@ async fn main() {
 
             let pattern_matcher = Arc::new(pattern_matcher);
 
-            // Spawn a single task to process events and handle retries using a VecDeque
             let handle = tokio::spawn({
                 let pattern_matcher = pattern_matcher.clone();
                 let process_event = process_event.clone();
@@ -383,7 +382,7 @@ async fn main() {
                     use std::collections::VecDeque;
                     let mut retry_queue: VecDeque<Event> = VecDeque::new();
 
-                    // Define a function to drain the retry queue with a max retry count per event
+                    // Drain retry queue with a max retry count per event
                     async fn drain_queue<F>(
                         retry_queue: &mut std::collections::VecDeque<Event>,
                         pattern_matcher: Arc<PatternMatcher>,
