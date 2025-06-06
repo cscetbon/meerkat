@@ -344,17 +344,11 @@ async fn main() {
                     let db = db.clone();
                     async move {
                         debug!("Processing event: {event:?}");
-                        // Check condition to decide whether to retry
-                        // Check if vertices exist before processing
                         let vertices_check_result = match event.vertices_exist(&db).await {
                             Ok(vertices_exist) if !vertices_exist => {
-                                debug!("Vertices do not exist, retrying later... {:?}", event);
                                 Some(format!("Vertices do not exist for event: {:?}", event))
                             }
-                            Err(err) => {
-                                error!("Error checking if vertices exist: {err}");
-                                Some(format!("Error checking vertices existence: {err}"))
-                            }
+                            Err(err) => Some(format!("Error checking vertices existence: {err}")),
                             _ => {
                                 debug!("Vertices exist, no need to retry 🙌 {:?}", event);
                                 None // Vertices exist, continue processing
