@@ -15,6 +15,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
@@ -350,22 +351,21 @@ async fn main() {
                                 Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
                             > + Sync,
                     {
+                        debug!("Draining retry queue");
                         if retry_queue.is_empty() {
                             return;
                         }
                         let max_count = retry_queue.len() * 5;
                         let mut retry_counts = 0;
-                        while let Some(event) = retry_queue.pop_front() {
-                            let event_clone = event.clone();
-                            if let Err(err) =
-                                process_event(event_clone, pattern_matcher.clone()).await
-                            {
+                        while let Some(retried_event) = retry_queue.pop_front() {
+                            let event = retried_event.clone();
+                            if let Err(err) = process_event(event, pattern_matcher.clone()).await {
                                 retry_counts += 1;
                                 error!(
                                     "Error processing retry event: {}, retry count: {}. Moving it to the back of the queue",
                                     err, retry_counts
                                 );
-                                retry_queue.push_back(event);
+                                retry_queue.push_back(retried_event);
                             }
                             if retry_counts >= max_count {
                                 error!("Event failed after 5 retries, dropping from queue");
@@ -385,43 +385,17 @@ async fn main() {
                                 >
                         };
 
+                    let mut retry_ticker = tokio::time::interval(Duration::from_millis(100));
+
                     loop {
-                        // Always prioritize new events from the channel
-                        match pattern_rx.try_recv() {
-                            Ok(event) => {
-                                if let Err(err) =
-                                    process_event(event.clone(), pattern_matcher.clone()).await
-                                {
-                                    // Push failed event to the back (treated last)
-                                    retry_queue.push_back(event);
-                                    error!(
-                                        "Error processing event: {}, pushed to retry queue",
-                                        err
-                                    );
-                                }
-                            }
-                            Err(async_broadcast::TryRecvError::Empty) => {
-                                // No new event, so try to process retry queue (from the front, oldest first)
-                                if let Some(event) = retry_queue.pop_front() {
-                                    if let Err(err) =
-                                        process_event(event.clone(), pattern_matcher.clone()).await
-                                    {
-                                        // If still fails, push it to the back (treated last)
-                                        error!(
-                                            "Error processing retry event: {}, moving it to the back of the queue",
-                                            err
-                                        );
-                                        retry_queue.push_back(event);
-                                    }
-                                    continue;
-                                }
-                                // No events to process, block until a new event arrives
-                                match pattern_rx.recv().await {
+                        tokio::select! {
+                            result = pattern_rx.recv() => {
+                                match result {
                                     Ok(event) => {
                                         if let Err(err) =
-                                            process_event(event.clone(), pattern_matcher.clone())
-                                                .await
+                                            process_event(event.clone(), pattern_matcher.clone()).await
                                         {
+                                            // Push failed event to the back (treated last)
                                             retry_queue.push_back(event);
                                             error!(
                                                 "Error processing event: {}, pushed to retry queue",
@@ -439,21 +413,26 @@ async fn main() {
                                         break;
                                     }
                                     Err(async_broadcast::RecvError::Overflowed(_)) => {
-                                        continue;
+                                        // Overflowed, can continue or log
                                     }
                                 }
                             }
-                            Err(async_broadcast::TryRecvError::Closed) => {
-                                drain_queue(
-                                    &mut retry_queue,
-                                    pattern_matcher.clone(),
-                                    &process_event_boxed,
-                                )
-                                .await;
-                                break;
-                            }
-                            Err(async_broadcast::TryRecvError::Overflowed(_)) => {
-                                continue;
+                            _ = retry_ticker.tick() => {
+                                if let Some(retried_event) = retry_queue.pop_front() {
+                                    if let Err(err) = process_event(
+                                        retried_event.clone(),
+                                        pattern_matcher.clone(),
+                                    )
+                                    .await
+                                    {
+                                        // If still fails, push it to the back (treated last)
+                                        error!(
+                                            "Error processing retry event: {}, moving it to the back of the queue",
+                                            err
+                                        );
+                                        retry_queue.push_back(retried_event);
+                                    }
+                                }
                             }
                         }
                     }
