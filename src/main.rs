@@ -83,51 +83,6 @@ async fn scrape_source_data(
     debug!("Ending scrape_source_data process");
 }
 
-async fn load_data(
-    mut rx: async_broadcast::Receiver<serde_json::Value>,
-    notify: Arc<Notify>,
-    counter: Arc<AtomicUsize>,
-    source_code: &str,
-    filter_condition: Option<&str>,
-    db: Surreal<Any>,
-    pattern_tx: async_broadcast::Sender<Event>,
-) {
-    let mut compiled_program = match ingest::CompiledProgram::new(source_code, filter_condition) {
-        Ok(program) => program,
-        Err(_) => {
-            error!("failed to compile source code, exiting...");
-            std::process::exit(1);
-        }
-    };
-    debug!("\nCompiled program: \n{:?}", compiled_program);
-
-    // Decrement the counter when a subscriber finishes
-    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
-        // If the counter reaches 0, notify the ingestion task
-        debug!("Notify one as we reached the number of threads");
-        notify.notify_one();
-    }
-
-    debug!("Starting reading messages");
-    debug!("rx is {:?}", rx);
-    while let Ok(message) = rx.recv().await {
-        debug!("Received line: {}", message);
-        let wrapped_message = serde_json::json!({ "msg": message });
-        debug!("Message passed to resolve: {}", wrapped_message);
-        match compiled_program.resolve(wrapped_message) {
-            Ok(resolved_message) => {
-                debug!("Message resolved successfully: {:?}", resolved_message);
-                if let Some(graph_data) = resolved_message.get("_meerkat_") {
-                    process_vertices(graph_data, &db).await;
-                    process_edges(graph_data, &db, &pattern_tx).await;
-                }
-            }
-            Err(err) => error!("{err}"),
-        }
-    }
-    debug!("Ending load_data process");
-}
-
 fn handle_timestamp(content: &mut serde_json::Value) {
     if let serde_json::Value::Object(ref mut map) = *content {
         let datetime = map
@@ -550,16 +505,44 @@ async fn main() {
                 let pattern_tx = pattern_tx.clone();
 
                 let load_handle = tokio::spawn(async move {
-                    load_data(
-                        rx,
-                        notify_loader,
-                        counter,
+                    let mut compiled_program = match ingest::CompiledProgram::new(
                         &source_code,
                         filter_condition.as_deref(),
-                        db_clone,
-                        pattern_tx,
-                    )
-                    .await;
+                    ) {
+                        Ok(program) => program,
+                        Err(_) => {
+                            error!("failed to compile source code, exiting...");
+                            std::process::exit(1);
+                        }
+                    };
+                    debug!("\nCompiled program: \n{:?}", compiled_program);
+
+                    // Decrement the counter when a subscriber finishes
+                    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        // If the counter reaches 0, notify the ingestion task
+                        debug!("Notify one as we reached the number of threads");
+                        notify_loader.notify_one();
+                    }
+
+                    debug!("Starting reading messages");
+                    debug!("rx is {:?}", rx);
+                    let mut rx = rx;
+                    while let Ok(message) = rx.recv().await {
+                        debug!("Received line: {}", message);
+                        let wrapped_message = serde_json::json!({ "msg": message });
+                        debug!("Message passed to resolve: {}", wrapped_message);
+                        match compiled_program.resolve(wrapped_message) {
+                            Ok(resolved_message) => {
+                                debug!("Message resolved successfully: {:?}", resolved_message);
+                                if let Some(graph_data) = resolved_message.get("_meerkat_") {
+                                    process_vertices(graph_data, &db_clone).await;
+                                    process_edges(graph_data, &db_clone, &pattern_tx).await;
+                                }
+                            }
+                            Err(err) => error!("{err}"),
+                        }
+                    }
+                    debug!("Ending load_data process");
                     println!("Load data finished with source_code: {}", source_code);
                 });
                 handles.push(load_handle);
