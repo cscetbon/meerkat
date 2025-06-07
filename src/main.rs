@@ -11,6 +11,7 @@ use pattern::Event;
 use pattern::matching::Patch;
 use pattern::matching::pattern_matcher::PatternMatcher;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -335,61 +336,20 @@ async fn main() {
                 let pattern_matcher = pattern_matcher.clone();
                 let process_event = process_event.clone();
                 async move {
-                    use std::collections::VecDeque;
                     let mut retry_queue: VecDeque<Event> = VecDeque::new();
-
-                    // Drain retry queue with a max retry count per event
-                    async fn drain_queue<F>(
-                        retry_queue: &mut std::collections::VecDeque<Event>,
-                        pattern_matcher: Arc<PatternMatcher>,
-                        process_event: &F,
-                    ) where
-                        F: Fn(
-                                Event,
-                                Arc<PatternMatcher>,
-                            ) -> std::pin::Pin<
-                                Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                            > + Sync,
-                    {
-                        debug!("Draining retry queue");
-                        if retry_queue.is_empty() {
-                            return;
-                        }
-                        let max_count = retry_queue.len() * 5;
-                        let mut retry_counts = 0;
-                        while let Some(retried_event) = retry_queue.pop_front() {
-                            let event = retried_event.clone();
-                            if let Err(err) = process_event(event, pattern_matcher.clone()).await {
-                                retry_counts += 1;
-                                error!(
-                                    "Error processing retry event: {}, retry count: {}. Moving it to the back of the queue",
-                                    err, retry_counts
-                                );
-                                retry_queue.push_back(retried_event);
-                            }
-                            if retry_counts >= max_count {
-                                error!("Event failed after 5 retries, dropping from queue");
-                                break;
-                            }
-                        }
-                    }
-
-                    // Wrap process_event so it can be passed to drain_queue
-                    let process_event_boxed =
-                        |event: Event, pattern_matcher: Arc<PatternMatcher>| {
-                            Box::pin(process_event(event, pattern_matcher))
-                                as std::pin::Pin<
-                                    Box<
-                                        dyn std::future::Future<Output = Result<(), String>> + Send,
-                                    >,
-                                >
-                        };
-
                     let mut retry_ticker = tokio::time::interval(Duration::from_millis(100));
+                    let mut channel_closed = false;
 
                     loop {
+                        if channel_closed && retry_queue.is_empty() {
+                            break;
+                        }
+
                         tokio::select! {
-                            result = pattern_rx.recv() => {
+                            biased;
+
+                            // Receive new events if channel is not closed
+                            result = pattern_rx.recv(), if !channel_closed => {
                                 match result {
                                     Ok(event) => {
                                         if let Err(err) =
@@ -404,13 +364,7 @@ async fn main() {
                                         }
                                     }
                                     Err(async_broadcast::RecvError::Closed) => {
-                                        drain_queue(
-                                            &mut retry_queue,
-                                            pattern_matcher.clone(),
-                                            &process_event_boxed,
-                                        )
-                                        .await;
-                                        break;
+                                        channel_closed = true;
                                     }
                                     Err(async_broadcast::RecvError::Overflowed(_)) => {
                                         // Overflowed, can continue or log
@@ -418,9 +372,9 @@ async fn main() {
                                 }
                             }
                             _ = retry_ticker.tick() => {
-                                if let Some(retried_event) = retry_queue.pop_front() {
+                                if let Some(event) = retry_queue.pop_front() {
                                     if let Err(err) = process_event(
-                                        retried_event.clone(),
+                                        event.clone(),
                                         pattern_matcher.clone(),
                                     )
                                     .await
@@ -430,7 +384,7 @@ async fn main() {
                                             "Error processing retry event: {}, moving it to the back of the queue",
                                             err
                                         );
-                                        retry_queue.push_back(retried_event);
+                                        retry_queue.push_back(event);
                                     }
                                 }
                             }
