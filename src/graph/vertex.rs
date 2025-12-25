@@ -70,6 +70,8 @@ impl Function for CreateVertex {
         &[
             Example {
                 title: "create vertex @movie",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .movie = {"id": "movie:1", "budget": 65000000, "revenue": 262797249, "year": 1995}
                     create_vertex(.movie)
@@ -82,6 +84,8 @@ impl Function for CreateVertex {
             },
             Example {
                 title: "fail to create vertex @movie without an id",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .movie = {"year": 1995}
                     create_vertex(.movie)
@@ -90,6 +94,8 @@ impl Function for CreateVertex {
             },
             Example {
                 title: "fail to create vertex @movie if it's missing",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {}
                     create_vertex(.movie)

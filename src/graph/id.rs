@@ -88,6 +88,8 @@ impl Function for RecordId {
         &[
             Example {
                 title: "create a record_id with an id",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .p1 = 123
                     .node.id = record_id("node", [.p1])
@@ -96,6 +98,8 @@ impl Function for RecordId {
             },
             Example {
                 title: "create a record_id with multiple ids of same type",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .p1 = 1
                     .p2 = 2
@@ -105,6 +109,8 @@ impl Function for RecordId {
             },
             Example {
                 title: "create a record_id with multiple ids of # types",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .p1 = "a"
                     .p2 = 10
@@ -114,6 +120,8 @@ impl Function for RecordId {
             },
             Example {
                 title: "fail to create a record id with a non existing id",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     .p1 = 10
                     .node.id = record_id("node", [.p1, .p2])

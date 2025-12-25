@@ -172,18 +172,26 @@ async fn process_edges(
                     }
                     debug!("Edge created successfully: {relation}");
 
+                    let (r#in, out) = match direction {
+                        "->" => (to.clone(), from.clone()),
+                        "<-" => (from.clone(), to.clone()),
+                        _ => {
+                            error!("Unknown direction: {}", direction);
+                            (from.clone(), to.clone())
+                        }
+                    };
                     let json = Event::Edge {
                         id,
-                        r#in: from,
-                        out: to,
+                        r#in,
+                        out,
                         timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)
                             .unwrap()
                             .with_timezone(&chrono::Utc),
                     };
                     debug!(?json);
-                    println!("Broadcasting edge to pattern matchers");
+                    debug!("Broadcasting edge to pattern matchers");
                     if pattern_tx.broadcast(json.clone()).await.is_err() {
-                        println!("ERROR WHEN BROADCASTING MESSAGE");
+                        debug!("ERROR WHEN BROADCASTING MESSAGE");
                         error!("Failed to send message {json:?}, will retry");
                         let mut backoff = 1;
                         while let Err(e) = pattern_tx.try_broadcast(json.clone()) {
@@ -192,7 +200,7 @@ async fn process_edges(
                             backoff = (backoff * 2).min(60); // Exponential backoff with a max of 60 seconds
                         }
                     }
-                    println!("Message broadcasted successfully");
+                    debug!("Message broadcasted successfully");
                 }
                 Err(err) => {
                     error!("Failed to create edge {}{}{}: {}", from, direction, to, err)

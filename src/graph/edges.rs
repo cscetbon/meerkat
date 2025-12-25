@@ -166,6 +166,8 @@ impl Function for CreateEdges {
         &[
             Example {
                 title: "Missing left vertex",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"person": {"id": "2"}, "acted_in": {"id": "3"}}
                     create_edges("@movie<-acted_in<-@person")
@@ -174,6 +176,8 @@ impl Function for CreateEdges {
             },
             Example {
                 title: "Missing right vertex",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}}
                     create_edges("@movie<-acted_in<-@person")
@@ -182,6 +186,8 @@ impl Function for CreateEdges {
             },
             Example {
                 title: "@movie<-acted_in<-@person",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}}
                     create_edges("@movie<-acted_in<-@person")
@@ -192,6 +198,8 @@ impl Function for CreateEdges {
             },
             Example {
                 title: "failing @movie<-@acted_in<-@person",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}}
                     create_edges("@movie<-@acted_in<-@person")
@@ -200,6 +208,8 @@ impl Function for CreateEdges {
             },
             Example {
                 title: "@movie<-@acted_in<-@person",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {}}
                     create_edges("@movie<-acted_in<-@person")
@@ -208,6 +218,8 @@ impl Function for CreateEdges {
             },
             Example {
                 title: "@movie<-@acted_in<-@person",
+                file: "",
+                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {"id": "3"}}
                     create_edges("@movie<-acted_in<-@person")

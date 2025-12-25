@@ -186,19 +186,19 @@ pub fn get_matched_pattern_index_and_store_aliases(
                         Direction::Right => {
                             debug!("Right direction found");
                             (
-                                edge_pattern.v1_table.clone(),
                                 edge_pattern.v2_table.clone(),
-                                &edge_pattern.v1_alias_info.alias,
+                                edge_pattern.v1_table.clone(),
                                 &edge_pattern.v2_alias_info.alias,
+                                &edge_pattern.v1_alias_info.alias,
                             )
                         }
                         Direction::Left => {
                             debug!("Left direction found");
                             (
-                                edge_pattern.v2_table.clone(),
                                 edge_pattern.v1_table.clone(),
-                                &edge_pattern.v2_alias_info.alias,
+                                edge_pattern.v2_table.clone(),
                                 &edge_pattern.v1_alias_info.alias,
+                                &edge_pattern.v2_alias_info.alias,
                             )
                         }
                     };

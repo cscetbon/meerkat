@@ -165,7 +165,7 @@ impl PatternMatcher {
                             debug!(v1 = ?v1, v2 = ?v2, "is not valid");
                             return None;
                         }
-                        no_more_work = false; // not sure we need it here
+                        // no_more_work = false; // not sure we need it here
                         continue;
                     } else {
                         debug!("v2_alias_info.in_cache is false");
@@ -282,8 +282,8 @@ impl PatternMatcher {
             # Example of an event for an edge
             {
                 id: directed:9qneextk5eaybx4q606u,
-                in: person:13,
-                out: movie:3,
+                in: movie:3,
+                out: person:13,
                 timestamp: d'2025-01-20T01:12:50.665Z',
                 ...
             }
