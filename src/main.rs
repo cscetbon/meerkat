@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
-use tracing::{debug, error};
+use tracing::error;
 
 mod cli;
 mod database;
@@ -321,6 +321,7 @@ async fn run_pipeline(
     let stop_clone = stop.clone();
     let match_count = Arc::new(AtomicUsize::new(0));
     let match_count_clone = match_count.clone();
+    let mp = m.clone();
 
     let poller = if !action_tables.is_empty() {
         let tables = action_tables.clone();
@@ -363,12 +364,13 @@ async fn run_pipeline(
                                                 .map(|(k, v)| (k.clone(), v.clone()))
                                                 .collect();
                                         let output = serde_json::Value::Object(filtered);
-                                        if show_time {
+                                        let line = if show_time {
                                             let now = chrono::Utc::now().format("%H:%M:%S%.3f");
-                                            println!("[{now}] {output}");
+                                            format!("[{now}] {output}")
                                         } else {
-                                            println!("{output}");
-                                        }
+                                            format!("{output}")
+                                        };
+                                        mp.suspend(|| println!("{line}"));
                                         match_count_clone.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -419,19 +421,19 @@ async fn run_pipeline(
         }
     }
 
-    let show_time = std::env::var("RUST_LOG").is_ok();
     let already = match_count.load(Ordering::Relaxed);
     if results.len() > already {
         for row in results.iter().skip(already) {
-            if show_time {
+            let line = if show_time {
                 let now = chrono::Utc::now().format("%H:%M:%S%.3f");
-                println!("[{now}] {row}");
+                format!("[{now}] {row}")
             } else {
-                println!("{row}");
-            }
+                format!("{row}")
+            };
+            m.suspend(|| println!("{line}"));
         }
     } else if results.is_empty() && already == 0 {
-        println!("No matches found.");
+        m.suspend(|| println!("No matches found."));
     }
 
     results
