@@ -78,10 +78,13 @@ impl EdgeProcessor {
             };
 
             if let Value::Object(content) = action_value {
-                if let Some(Value::Bytes(_)) = content.get("id") {
-                    action_content = remove_sub_objects(content);
-                } else {
-                    return Err(format!("edge @{action_name} does not have an id"));
+                match content.get("id") {
+                    Some(id @ (Value::Bytes(_) | Value::Object(_))) => {
+                        let id = id.clone();
+                        action_content = remove_sub_objects(content);
+                        action_content.insert("id".to_string(), id);
+                    }
+                    _ => return Err(format!("edge @{action_name} does not have an id")),
                 }
             } else {
                 return Err(format!("edge @{action_name} can't be found"));
@@ -302,5 +305,88 @@ mod tests {
             EdgeProcessor::get_edges("@a->@b<-@c<-@d->@e".to_string()),
             Err("Mixed direction of edges in the input string @a->@b<-@c<-@d->@e".to_string())
         );
+    }
+
+    #[test]
+    fn test_get_action_content_root_with_object_id() {
+        // Simulate @person->@->@movie where @ is the root with an Object id
+        // (as produced by record_id!)
+        let root = Value::Object(
+            [
+                (
+                    KeyString::from("id"),
+                    Value::Object(
+                        [(
+                            KeyString::from("acted_in"),
+                            Value::Array(vec![
+                                Value::Integer(11181),
+                                Value::Integer(1411),
+                            ]),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                ),
+                (KeyString::from("role"), Value::from("Prince Hamlet")),
+                (KeyString::from("tmdbId"), Value::Integer(11181)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let left_id = Value::from("person:11181");
+        let right_id = Value::from("movie:1411");
+
+        let result =
+            EdgeProcessor::get_action_content(&root, "@", &left_id, &right_id).unwrap();
+        assert!(
+            result.contains_key("id"),
+            "content must preserve the id field"
+        );
+        assert!(
+            result.contains_key("role"),
+            "content must preserve non-sub-object fields"
+        );
+    }
+
+    #[test]
+    fn test_get_action_content_root_with_bytes_id() {
+        // Simulate @ with a Bytes id (string id)
+        let root = Value::Object(
+            [
+                (KeyString::from("id"), Value::from("edge:123")),
+                (KeyString::from("weight"), Value::Integer(5)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let left_id = Value::from("a:1");
+        let right_id = Value::from("b:2");
+
+        let result =
+            EdgeProcessor::get_action_content(&root, "@", &left_id, &right_id).unwrap();
+        assert!(
+            result.contains_key("id"),
+            "content must preserve the id field"
+        );
+        assert_eq!(result["id"], Value::from("edge:123"));
+    }
+
+    #[test]
+    fn test_get_action_content_root_without_id() {
+        let root = Value::Object(
+            [(KeyString::from("name"), Value::from("no id here"))]
+                .into_iter()
+                .collect(),
+        );
+
+        let result = EdgeProcessor::get_action_content(
+            &root,
+            "@",
+            &Value::from("a:1"),
+            &Value::from("b:2"),
+        );
+        assert!(result.is_err());
     }
 }
