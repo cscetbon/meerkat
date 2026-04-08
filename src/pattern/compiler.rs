@@ -54,8 +54,11 @@ impl PatternCompiler {
             ));
         }
 
-        for (i, trigger_edge) in self.edge_patterns.iter().enumerate() {
-            statements.push(self.compile_event(i, trigger_edge));
+        // Only create events when there are actions to trigger
+        if !self.actions.is_empty() {
+            for (i, trigger_edge) in self.edge_patterns.iter().enumerate() {
+                statements.push(self.compile_event(i, trigger_edge));
+            }
         }
 
         statements
@@ -71,32 +74,15 @@ impl PatternCompiler {
     }
 
     pub async fn catch_up(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
-        #[derive(SurrealValue)]
-        struct EdgeRow {
-            #[surreal(rename = "in")]
-            src: RecordId,
-            out: RecordId,
+        if self.actions.is_empty() {
+            return Ok(());
         }
 
-        // Collect all edges from each pattern table
-        let mut edge_rows: Vec<Vec<(RecordId, RecordId)>> = Vec::new();
-        for ep in &self.edge_patterns {
-            let mut result = db
-                .query(format!("SELECT in, out FROM {}", ep.edge))
-                .await?;
-            let rows: Vec<EdgeRow> = result.take(0)?;
-            // Map to (v1_id, v2_id) based on direction
-            let mapped: Vec<(RecordId, RecordId)> = rows
-                .into_iter()
-                .map(|r| match ep.direction {
-                    Direction::Right => (r.src, r.out),
-                    Direction::Left => (r.out, r.src),
-                })
-                .collect();
-            edge_rows.push(mapped);
+        let edge_rows = self.collect_edge_rows(db).await?;
+        if edge_rows.is_empty() || edge_rows[0].is_empty() {
+            return Ok(());
         }
 
-        // Start with the first edge's rows and iteratively join
         let action_query = self.compile_action_query();
 
         for (v1, v2) in &edge_rows[0] {
@@ -117,6 +103,121 @@ impl PatternCompiler {
             }
         }
         Ok(())
+    }
+
+    pub async fn query_results(
+        &self,
+        db: &Surreal<Any>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        if !self.actions.is_empty() {
+            let mut all_results = Vec::new();
+            for action in &self.actions {
+                let exprs = self.output_select_expr();
+                let select = if exprs.is_empty() {
+                    "*".to_string()
+                } else {
+                    exprs.join(", ")
+                };
+                let query = format!("SELECT {select} FROM {}", action.edge);
+                let mut result = db.query(&query).await?;
+                let rows: Vec<serde_json::Value> = result.take(0)?;
+                all_results.extend(rows);
+            }
+            return Ok(all_results);
+        }
+
+        // No actions: do the join and fetch output fields directly
+        let edge_rows = self.collect_edge_rows(db).await?;
+        if edge_rows.is_empty() || edge_rows[0].is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut results = Vec::new();
+        for (v1, v2) in &edge_rows[0] {
+            let mut alias_values: HashMap<String, RecordId> = HashMap::new();
+            if let Some(ref a) = self.edge_patterns[0].v1_alias_info.alias {
+                alias_values.insert(a.clone(), v1.clone());
+            }
+            if let Some(ref a) = self.edge_patterns[0].v2_alias_info.alias {
+                alias_values.insert(a.clone(), v2.clone());
+            }
+
+            if self.check_remaining_edges(&edge_rows, &alias_values, 1) {
+                let row = self.fetch_match_output(db, &alias_values).await?;
+                results.push(row);
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn collect_edge_rows(
+        &self,
+        db: &Surreal<Any>,
+    ) -> Result<Vec<Vec<(RecordId, RecordId)>>, Box<dyn Error>> {
+        #[derive(SurrealValue)]
+        struct EdgeRow {
+            #[surreal(rename = "in")]
+            src: RecordId,
+            out: RecordId,
+        }
+
+        let mut edge_rows = Vec::new();
+        for ep in &self.edge_patterns {
+            let mut result = db
+                .query(format!("SELECT in, out FROM {}", ep.edge))
+                .await?;
+            let rows: Vec<EdgeRow> = result.take(0)?;
+            let mapped: Vec<(RecordId, RecordId)> = rows
+                .into_iter()
+                .map(|r| match ep.direction {
+                    Direction::Right => (r.src, r.out),
+                    Direction::Left => (r.out, r.src),
+                })
+                .collect();
+            edge_rows.push(mapped);
+        }
+        Ok(edge_rows)
+    }
+
+    async fn fetch_match_output(
+        &self,
+        db: &Surreal<Any>,
+        alias_values: &HashMap<String, RecordId>,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let alias_map: HashMap<String, String> = alias_values
+            .keys()
+            .map(|a| (a.clone(), format!("$alias_{a}")))
+            .collect();
+
+        let (content_lets, content) = self.compile_content(&alias_map);
+
+        let return_obj = if content.is_empty() {
+            let fields: Vec<String> = alias_map
+                .iter()
+                .map(|(alias, var)| format!("{alias}: {var}"))
+                .collect();
+            format!("{{ {} }}", fields.join(", "))
+        } else {
+            content
+                .strip_prefix(" CONTENT ")
+                .unwrap_or("{}")
+                .to_string()
+        };
+
+        let mut lines = content_lets;
+        lines.push(format!("RETURN {return_obj}"));
+        let return_idx = lines.len() - 1;
+        let query_str = lines.join(";\n");
+
+        let mut query = db.query(&query_str);
+        for (alias, id) in alias_values {
+            query = query.bind((format!("alias_{alias}"), id.clone()));
+        }
+
+        let mut result = query.await?;
+        let row: Option<serde_json::Value> = result.take(return_idx)?;
+        Ok(row.unwrap_or(serde_json::Value::Null))
     }
 
     fn check_remaining_edges(
@@ -167,10 +268,6 @@ impl PatternCompiler {
             }
         }
         self.compile_action(&alias_map)
-    }
-
-    pub fn result_tables(&self) -> Vec<String> {
-        self.actions.iter().map(|a| a.edge.clone()).collect()
     }
 
     pub fn output_select_expr(&self) -> Vec<String> {
@@ -989,5 +1086,169 @@ mod tests {
 
         compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 1, "Should be recreated after delete");
+    }
+
+    #[tokio::test]
+    async fn test_pattern_without_actions() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                / -> m as movieId, m.title as movie, p as personId, p.name as actor
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint Eastwood'")
+            .await
+            .unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'")
+            .await
+            .unwrap();
+
+        db.query("RELATE person:1->acted_in->movie:1")
+            .await
+            .unwrap();
+        db.query("RELATE person:1->directed->movie:1")
+            .await
+            .unwrap();
+
+        let results = compiler.query_results(&db).await.unwrap();
+        assert_eq!(results.len(), 1, "Should detect the match without any actions");
+        assert_eq!(results[0]["movie"], "Unforgiven");
+        assert_eq!(results[0]["actor"], "Clint Eastwood");
+    }
+
+    #[tokio::test]
+    async fn test_pattern_without_actions_multiple_matches() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                / -> m.title as movie, p.name as actor
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint Eastwood'")
+            .await
+            .unwrap();
+        db.query("CREATE person:2 SET name = 'Ben Affleck'")
+            .await
+            .unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'")
+            .await
+            .unwrap();
+        db.query("CREATE movie:2 SET title = 'Argo'")
+            .await
+            .unwrap();
+
+        db.query("RELATE person:1->acted_in->movie:1")
+            .await
+            .unwrap();
+        db.query("RELATE person:1->directed->movie:1")
+            .await
+            .unwrap();
+        db.query("RELATE person:2->acted_in->movie:2")
+            .await
+            .unwrap();
+        db.query("RELATE person:2->directed->movie:2")
+            .await
+            .unwrap();
+
+        let results = compiler.query_results(&db).await.unwrap();
+        assert_eq!(results.len(), 2);
+        let actors: Vec<&str> = results.iter().map(|r| r["actor"].as_str().unwrap()).collect();
+        assert!(actors.contains(&"Clint Eastwood"));
+        assert!(actors.contains(&"Ben Affleck"));
+    }
+
+    #[tokio::test]
+    async fn test_pattern_without_actions_no_false_positive() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                / -> m.title as movie, p.name as actor
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1, person:2, movie:1")
+            .await
+            .unwrap();
+
+        // Person 1 acted, Person 2 directed — different people, no match
+        db.query("RELATE person:1->acted_in->movie:1")
+            .await
+            .unwrap();
+        db.query("RELATE person:2->directed->movie:1")
+            .await
+            .unwrap();
+
+        let results = compiler.query_results(&db).await.unwrap();
+        assert_eq!(results.len(), 0, "Different people should not match");
+    }
+
+    #[tokio::test]
+    async fn test_pattern_with_multiple_actions() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                    + m->has_actor_director->p
+                / -> m.title as movie, p.name as actor
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint Eastwood'")
+            .await
+            .unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'")
+            .await
+            .unwrap();
+
+        db.query("RELATE person:1->acted_in->movie:1")
+            .await
+            .unwrap();
+        db.query("RELATE person:1->directed->movie:1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            count_results(&db, "acted_and_directed").await,
+            1,
+            "First action table should have a match"
+        );
+        assert_eq!(
+            count_results(&db, "has_actor_director").await,
+            1,
+            "Second action table should have a match"
+        );
+
+        let results = compiler.query_results(&db).await.unwrap();
+        assert_eq!(results.len(), 2, "query_results should return from both action tables");
     }
 }

@@ -216,7 +216,7 @@ async fn run_pipeline(
     config: &Config,
     variables: &HashMap<String, String>,
     db: &Surreal<Any>,
-) -> Vec<(String, Vec<serde_json::Value>)> {
+) -> Vec<serde_json::Value> {
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
         "[{percent}%] {bar:100} {decimal_bytes:>10}/{decimal_total_bytes:10} {msg}",
@@ -312,18 +312,11 @@ async fn run_pipeline(
 
     let mut results = Vec::new();
     for compiler in &compilers {
-        for table in compiler.result_tables() {
-            let exprs = compiler.output_select_expr();
-            let select = if exprs.is_empty() {
-                "*".to_string()
-            } else {
-                exprs.join(", ")
-            };
-            let query = format!("SELECT {select} FROM {table}");
-            let mut result = db.query(&query).await.expect("Unable to query results");
-            let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-            results.push((table, rows));
-        }
+        let rows = compiler
+            .query_results(db)
+            .await
+            .expect("Unable to query results");
+        results.extend(rows);
     }
     results
 }
@@ -378,12 +371,16 @@ async fn main() {
     .expect("Unable to connect to database")
     .client;
 
+    println!("Searching for patterns...");
+    println!();
+
     let results = run_pipeline(&config, &variables, &db).await;
 
-    for (table, rows) in &results {
-        println!("Pattern matches in '{table}': {}", rows.len());
-        for row in rows {
-            println!("  {row}");
+    if results.is_empty() {
+        println!("No matches found.");
+    } else {
+        for row in &results {
+            println!("{row}");
         }
     }
 }
@@ -475,18 +472,14 @@ patterns:
         // Clean up
         let _ = std::fs::remove_file(&csv_path);
 
-        assert_eq!(results.len(), 1);
-        let (table, rows) = &results[0];
-        assert_eq!(table, "acted_and_directed");
-
         // Keanu (123) acted + directed both movies. Morgan (456) only acted.
-        assert_eq!(rows.len(), 2, "Keanu acted+directed 2 movies, Morgan did not direct any");
+        assert_eq!(results.len(), 2, "Keanu acted+directed 2 movies, Morgan did not direct any");
 
-        let movies: Vec<&str> = rows.iter().map(|r| r["movie"].as_str().unwrap()).collect();
+        let movies: Vec<&str> = results.iter().map(|r| r["movie"].as_str().unwrap()).collect();
         assert!(movies.contains(&"The Matrix"));
         assert!(movies.contains(&"Gran Torino"));
 
-        for row in rows {
+        for row in &results {
             assert_eq!(row["person"], "Keanu Reeves");
         }
     }
