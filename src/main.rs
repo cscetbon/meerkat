@@ -448,19 +448,23 @@ async fn main() {
             .expect("Catch-up query failed");
     }
 
-    // Report pattern match results
-    for table in &result_tables {
-        let mut result = db
-            .query(format!(
-                "SELECT count() as total FROM {table} GROUP ALL"
-            ))
-            .await
-            .expect("Unable to query results");
-        let row: Option<serde_json::Value> = result.take(0).unwrap_or(None);
-        let count = row
-            .and_then(|v| v["total"].as_u64())
-            .unwrap_or(0);
-        println!("Pattern results in '{table}': {count} matches");
+    // Report pattern match results with output fields
+    for compiler in &compilers {
+        for table in compiler.result_tables() {
+            let exprs = compiler.output_select_expr();
+            let select = if exprs.is_empty() {
+                "*".to_string()
+            } else {
+                exprs.join(", ")
+            };
+            let query = format!("SELECT {select} FROM {table}");
+            let mut result = db.query(&query).await.expect("Unable to query results");
+            let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
+            println!("Pattern matches in '{table}': {}", rows.len());
+            for row in &rows {
+                println!("  {row}");
+            }
+        }
     }
 
 }
