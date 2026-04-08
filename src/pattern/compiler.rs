@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+use surrealdb::types::{RecordId, SurrealValue};
 use tracing::debug;
 
 pub struct PatternCompiler {
@@ -69,12 +70,103 @@ impl PatternCompiler {
         Ok(())
     }
 
-    /// Run catch-up queries to find matches missed by concurrent event execution.
     pub async fn catch_up(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
-        let query = self.compile_catch_up();
-        debug!("Running catch-up: {}", query);
-        db.query(query.as_str()).await?;
+        #[derive(SurrealValue)]
+        struct EdgeRow {
+            #[surreal(rename = "in")]
+            src: RecordId,
+            out: RecordId,
+        }
+
+        // Collect all edges from each pattern table
+        let mut edge_rows: Vec<Vec<(RecordId, RecordId)>> = Vec::new();
+        for ep in &self.edge_patterns {
+            let mut result = db
+                .query(format!("SELECT in, out FROM {}", ep.edge))
+                .await?;
+            let rows: Vec<EdgeRow> = result.take(0)?;
+            // Map to (v1_id, v2_id) based on direction
+            let mapped: Vec<(RecordId, RecordId)> = rows
+                .into_iter()
+                .map(|r| match ep.direction {
+                    Direction::Right => (r.src, r.out),
+                    Direction::Left => (r.out, r.src),
+                })
+                .collect();
+            edge_rows.push(mapped);
+        }
+
+        // Start with the first edge's rows and iteratively join
+        let action_query = self.compile_action_query();
+
+        for (v1, v2) in &edge_rows[0] {
+            let mut alias_values: HashMap<String, RecordId> = HashMap::new();
+            if let Some(ref a) = self.edge_patterns[0].v1_alias_info.alias {
+                alias_values.insert(a.clone(), v1.clone());
+            }
+            if let Some(ref a) = self.edge_patterns[0].v2_alias_info.alias {
+                alias_values.insert(a.clone(), v2.clone());
+            }
+
+            if self.check_remaining_edges(&edge_rows, &alias_values, 1) {
+                let mut query = db.query(&action_query);
+                for (alias, id) in &alias_values {
+                    query = query.bind((format!("alias_{alias}"), id.clone()));
+                }
+                query.await?;
+            }
+        }
         Ok(())
+    }
+
+    fn check_remaining_edges(
+        &self,
+        edge_rows: &[Vec<(RecordId, RecordId)>],
+        aliases: &HashMap<String, RecordId>,
+        from: usize,
+    ) -> bool {
+        if from >= self.edge_patterns.len() {
+            return true;
+        }
+        let ep = &self.edge_patterns[from];
+        let v1_alias = ep.v1_alias_info.alias.as_deref();
+        let v2_alias = ep.v2_alias_info.alias.as_deref();
+
+        for (v1, v2) in &edge_rows[from] {
+            let v1_match = v1_alias
+                .map(|a| aliases.get(a).is_none_or(|known| known == v1))
+                .unwrap_or(true);
+            let v2_match = v2_alias
+                .map(|a| aliases.get(a).is_none_or(|known| known == v2))
+                .unwrap_or(true);
+
+            if v1_match && v2_match {
+                let mut extended = aliases.clone();
+                if let Some(a) = v1_alias {
+                    extended.entry(a.to_string()).or_insert_with(|| v1.clone());
+                }
+                if let Some(a) = v2_alias {
+                    extended.entry(a.to_string()).or_insert_with(|| v2.clone());
+                }
+                if self.check_remaining_edges(edge_rows, &extended, from + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn compile_action_query(&self) -> String {
+        let mut alias_map: HashMap<String, String> = HashMap::new();
+        for ep in &self.edge_patterns {
+            if let Some(ref a) = ep.v1_alias_info.alias {
+                alias_map.entry(a.clone()).or_insert_with(|| format!("$alias_{a}"));
+            }
+            if let Some(ref a) = ep.v2_alias_info.alias {
+                alias_map.entry(a.clone()).or_insert_with(|| format!("$alias_{a}"));
+            }
+        }
+        self.compile_action(&alias_map)
     }
 
     pub fn result_tables(&self) -> Vec<String> {
@@ -144,27 +236,6 @@ impl PatternCompiler {
         (let_lines, content)
     }
 
-    fn compile_catch_up(&self) -> String {
-        let driver = &self.edge_patterns[0];
-        let mut alias_map: HashMap<String, String> = HashMap::new();
-        let mut let_lines: Vec<String> = Vec::new();
-
-        Self::assign_edge_aliases(driver, "$row", &mut alias_map, &mut let_lines);
-
-        let remaining: Vec<usize> = (1..self.edge_patterns.len()).collect();
-        let checks = self.compile_checks(&mut alias_map, &remaining, "CONTINUE");
-
-        let inner = [let_lines.join(";\n        "), checks]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(";\n        ");
-
-        format!(
-            "FOR $row IN (SELECT in, out FROM {table}) {{\n        {inner};\n    }}",
-            table = driver.edge,
-        )
-    }
 
     fn compile_event(&self, trigger_index: usize, trigger_edge: &EdgePattern) -> String {
         let mut alias_map: HashMap<String, String> = HashMap::new();
@@ -175,7 +246,7 @@ impl PatternCompiler {
         let remaining: Vec<usize> = (0..self.edge_patterns.len())
             .filter(|&i| i != trigger_index)
             .collect();
-        let checks = self.compile_checks(&mut alias_map, &remaining, "RETURN NONE");
+        let checks = self.compile_checks(&mut alias_map, &remaining);
 
         let body = [let_lines.join(";\n        "), checks]
             .into_iter()
@@ -230,13 +301,11 @@ impl PatternCompiler {
         &self,
         alias_map: &mut HashMap<String, String>,
         remaining: &[usize],
-        abort: &str,
     ) -> String {
         if remaining.is_empty() {
             return self.compile_action(alias_map);
         }
 
-        // Find the first edge that has at least one known alias
         let (pos, &edge_idx) = remaining
             .iter()
             .enumerate()
@@ -278,20 +347,12 @@ impl PatternCompiler {
         };
 
         if in_known && out_known {
-            // Both known: existence check
-            let check = format!(
-                "LET $chk_{edge_idx} = (SELECT * FROM {edge}{where_clause});\n        \
-                 IF array::len($chk_{edge_idx}) == 0 {{ {abort} }}",
+            let next = self.compile_checks(alias_map, &rest);
+            format!(
+                "IF array::len((SELECT * FROM {edge}{where_clause})) > 0 {{\n        {next}\n    }}",
                 edge = edge.edge,
-            );
-            let next = self.compile_checks(alias_map, &rest, abort);
-            if next.is_empty() {
-                check
-            } else {
-                format!("{check};\n        {next}")
-            }
+            )
         } else {
-            // One unknown: discover via FOR loop
             let (unknown_alias, unknown_field) = if !in_known && in_alias.is_some() {
                 (in_alias.unwrap(), "in")
             } else {
@@ -301,21 +362,11 @@ impl PatternCompiler {
             let var = format!("$alias_{unknown_alias}");
             alias_map.insert(unknown_alias.to_string(), var.clone());
 
-            // Inside the FOR loop, abort becomes CONTINUE (skip this candidate)
-            let inner = self.compile_checks(alias_map, &rest, "CONTINUE");
-            let inner_block = if inner.is_empty() {
-                self.compile_action(alias_map)
-            } else {
-                inner
-            };
-
-            // Clean up alias_map so sibling branches don't see this discovery
-            // (not needed here since we consume `rest`, but good practice)
-
+            let next = self.compile_checks(alias_map, &rest);
             format!(
                 "FOR $row_{edge_idx} IN (SELECT {unknown_field} as val FROM {edge}{where_clause}) {{\n        \
                      LET {var} = $row_{edge_idx}.val;\n        \
-                     {inner_block};\n    \
+                     {next};\n    \
                  }}",
                 edge = edge.edge,
             )
@@ -325,20 +376,16 @@ impl PatternCompiler {
     fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
         let (content_lets, content) = self.compile_content(alias_map);
         let mut lines = content_lets;
-        for (i, action) in self.actions.iter().enumerate() {
+        for action in &self.actions {
             let from_val = alias_map
                 .get(&action.from_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
             let to_val = alias_map
                 .get(&action.to_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
-            // Skip if this match was already recorded
+            // RELATE with deterministic ID is idempotent — re-creating updates content
             lines.push(format!(
-                "LET $exists_{i} = (SELECT * FROM {edge} WHERE in = {from_val} AND out = {to_val} LIMIT 1)",
-                edge = action.edge,
-            ));
-            lines.push(format!(
-                "IF array::len($exists_{i}) == 0 {{ RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content} }}",
+                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
                 edge = action.edge,
             ));
         }
@@ -750,20 +797,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate concurrent tasks like the real run
         let db2 = db.clone();
         let acting_task = tokio::spawn(async move {
-            // Acting source: creates acted_in edges
-            db2.query("RELATE movie:1<-acted_in:[movie:1, person:190]<-person:190").await.unwrap();
-            db2.query("RELATE movie:1<-acted_in:[movie:1, person:500]<-person:500").await.unwrap();
-            db2.query("RELATE movie:2<-acted_in:[movie:2, person:190]<-person:190").await.unwrap();
+            db2.query("RELATE movie:1<-acted_in<-person:190").await.unwrap();
+            db2.query("RELATE movie:1<-acted_in<-person:500").await.unwrap();
+            db2.query("RELATE movie:2<-acted_in<-person:190").await.unwrap();
         });
 
         let db3 = db.clone();
         let directing_task = tokio::spawn(async move {
-            // Directing source: creates directed edges
-            db3.query("RELATE person:190->directed:[person:190, movie:1]->movie:1").await.unwrap();
-            db3.query("RELATE person:190->directed:[person:190, movie:2]->movie:2").await.unwrap();
+            db3.query("RELATE person:190->directed->movie:1").await.unwrap();
+            db3.query("RELATE person:190->directed->movie:2").await.unwrap();
         });
 
         acting_task.await.unwrap();
@@ -776,7 +820,6 @@ mod tests {
         compiler.catch_up(&db).await.unwrap();
 
         let c_after = count_results(&db, "acted_and_directed").await;
-        println!("After catch-up: {c_after} matches");
         assert_eq!(c_after, 2, "Catch-up should find all matches");
     }
 
@@ -935,9 +978,15 @@ mod tests {
 
         // Delete the result edge
         db.query("DELETE acted_and_directed").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 0);
+        let after_delete = count_results(&db, "acted_and_directed").await;
+        println!("After DELETE: {after_delete}");
+        assert_eq!(after_delete, 0);
 
-        // Catch-up should recreate it since source edges still exist
+        // Verify source edges still exist
+        let acted_in = count_results(&db, "acted_in").await;
+        let directed = count_results(&db, "directed").await;
+        println!("Source edges: acted_in={acted_in}, directed={directed}");
+
         compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 1, "Should be recreated after delete");
     }

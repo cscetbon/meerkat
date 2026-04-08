@@ -16,6 +16,7 @@ use std::sync::{
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
+use surrealdb::types::ToSql;
 use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
@@ -163,7 +164,7 @@ async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
     .await;
 
     if let Err(err) = result {
-        error!("Failed to upsert vertex '{}': {}", vertex_id, err);
+        error!("Failed to upsert vertex '{}': {}", vertex_id.to_sql(), err);
     }
 }
 
@@ -188,6 +189,7 @@ async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             if let serde_json::Value::Object(ref mut map) = content {
                 map.remove("id");
             }
+            let (from, to, id) = (from.to_sql(), to.to_sql(), id.to_sql());
             let relation = format!("{from}{direction}{id}{direction}{to}");
             let query = format!("RELATE {relation} CONTENT {content}");
 

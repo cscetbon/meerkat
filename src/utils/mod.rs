@@ -1,7 +1,6 @@
 use regex::Regex;
 use std::sync::LazyLock;
-use surrealdb::RecordId;
-use tracing::debug;
+use surrealdb::types::{Array, RecordId, RecordIdKey, Value};
 
 static RE_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"->|<-").unwrap());
 
@@ -51,51 +50,56 @@ pub fn get_relations(input: String) -> Result<Vec<String>, String> {
     Ok(relations)
 }
 
+fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::String(s) => Value::String(s.clone()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Number(i.into())
+            } else {
+                Value::String(n.to_string())
+            }
+        }
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Object(map) => {
+            if let Some((k, v)) = map.iter().next() {
+                Value::RecordId(RecordId::new(k.as_str(), json_to_key(v)))
+            } else {
+                Value::None
+            }
+        }
+        _ => Value::None,
+    }
+}
+
+fn json_to_key(v: &serde_json::Value) -> RecordIdKey {
+    match v {
+        serde_json::Value::String(s) => RecordIdKey::String(s.clone()),
+        serde_json::Value::Number(n) => RecordIdKey::Number(n.as_i64().unwrap_or(0)),
+        serde_json::Value::Array(a) => {
+            RecordIdKey::Array(Array::from(a.iter().map(json_to_value).collect::<Vec<_>>()))
+        }
+        _ => RecordIdKey::String(v.to_string()),
+    }
+}
+
 pub fn get_node_id(node: &serde_json::Value, field: &str) -> RecordId {
     let node_id = node.get(field).expect("field not found in node");
     let node_id_map = node_id
         .as_object()
         .expect("node ID should be a map with one element");
-    debug!("Node ID map: {:?}", node_id_map);
-    let (key, value) = node_id_map
+    let (table, value) = node_id_map
         .iter()
         .next()
         .expect("node ID map should have one element");
-    let value = match &value {
-        serde_json::Value::String(s) => format!("`{}`", s),
-        serde_json::Value::Array(a) => {
-            let formatted_values: Vec<String> = a
-                .iter()
-                .filter_map(|item| match item {
-                    serde_json::Value::Object(map) => {
-                        if let Some((k, v)) = map.iter().next() {
-                            let value = match v {
-                                serde_json::Value::String(s) => format!("`{}`", s),
-                                _ => v.to_string(),
-                            };
-                            Some(format!("{}:{}", k, value))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => Some(item.to_string()),
-                })
-                .collect();
-            format!("[{}]", formatted_values.join(", "))
-        }
-        _ => value.to_string(),
-    };
-    let node_id: RecordId = format!("{key}:{value}")
-        .parse()
-        .expect("couldn't parse RecordId");
-    debug!("RecordId: {:?}", node_id);
-    node_id
+    RecordId::new(table.as_str(), json_to_key(value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use surrealdb::types::ToSql;
 
     #[test]
     fn test_get_node_id_with_string_value() {
@@ -106,7 +110,7 @@ mod tests {
         });
         let field = "id";
         let result = get_node_id(&node, field);
-        assert_eq!(result.to_string(), "table:⟨123⟩");
+        assert_eq!(result.to_sql(), "table:`123`");
     }
 
     #[test]
@@ -118,7 +122,7 @@ mod tests {
         });
         let field = "id";
         let result = get_node_id(&node, field);
-        assert_eq!(result.to_string(), "table:123");
+        assert_eq!(result.to_sql(), "table:123");
     }
 
     #[test]
@@ -133,7 +137,7 @@ mod tests {
         });
         let field = "id";
         let result = get_node_id(&node, field);
-        assert_eq!(result.to_string(), "table:[key1:value1, key2:value2]");
+        assert_eq!(result.to_sql(), "table:[key1:value1, key2:value2]");
     }
 
     #[test]
@@ -168,7 +172,7 @@ mod tests {
         });
         let field = "id";
         let result = get_node_id(&node, field);
-        assert_eq!(result.to_string(), "table:[key1:123, key2:true]");
+        assert_eq!(result.to_sql(), "table:[key1:123, key2:true]");
     }
 
     #[test]
@@ -184,6 +188,6 @@ mod tests {
         });
         let field = "id";
         let result = get_node_id(&node, field);
-        assert_eq!(result.to_string(), "table:[11181, 1411, key1:123]");
+        assert_eq!(result.to_sql(), "table:[11181, 1411, key1:123]");
     }
 }

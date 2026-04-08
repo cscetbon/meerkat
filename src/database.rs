@@ -16,7 +16,12 @@ impl Database {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let client = connect(url).await?;
         if let (Some(username), Some(password)) = (username.as_deref(), password.as_deref()) {
-            client.signin(Root { username, password }).await?;
+            client
+                .signin(Root {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                })
+                .await?;
         }
         let ns = ns.expect("Namespace is required");
         let db = db.expect("Database is required");
