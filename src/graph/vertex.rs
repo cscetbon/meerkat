@@ -26,7 +26,7 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
         if let Value::Object(map) = vertex {
             let id = map
                 .get("id")
-                .ok_or_else(|| "vertex does not have an id")?
+                .ok_or("vertex does not have an id")?
                 .clone();
             let content = remove_sub_objects(map);
 

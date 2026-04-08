@@ -5,9 +5,9 @@ use pest::Parser;
 #[grammar = "pattern/grammar.pest"]
 struct MyParser;
 
-pub fn parse(
-    input: &str,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>), pest::error::Error<Rule>> {
+type ParseResult = Result<(Vec<String>, Vec<String>, Vec<String>), pest::error::Error<Rule>>;
+
+pub fn parse(input: &str) -> ParseResult {
     let pairs = MyParser::parse(Rule::input, input)?;
     let result = pairs
         .into_iter()

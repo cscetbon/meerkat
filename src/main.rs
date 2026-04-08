@@ -2,15 +2,15 @@ use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
 use crate::utils::get_node_id;
-use chrono::TimeZone;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use pattern::compiler::PatternCompiler;
 use std::collections::HashMap;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
@@ -36,22 +36,16 @@ async fn scrape_source_data(
     bar: ProgressBar,
 ) {
     notify.notified().await;
-
-    let file = tokio::fs::File::open(&path)
-        .await
-        .expect("Unable to open file");
-
-    let reader = tokio::io::BufReader::new(file);
-    let mut rdr = csv_async::AsyncReader::from_reader(reader);
+    let file = tokio::fs::File::open(&path).await.expect("Unable to open file");
+    let mut rdr = csv_async::AsyncReader::from_reader(tokio::io::BufReader::new(file));
     let headers = rdr.headers().await.expect("Unable to read headers").clone();
-
     bar.set_position(headers.position().unwrap().byte());
+
     let mut records = rdr.into_records();
     let mut row_index: u64 = 0;
-
     while let Some(record) = records.next().await {
         let record = record.expect("Unable to read record");
-        let byte_offset: u64 = record.position().map(|p| p.byte()).unwrap_or(0) as u64;
+        let byte_offset = record.position().map(|p| p.byte()).unwrap_or(0);
 
         let mut json_map: serde_json::Map<String, serde_json::Value> = headers
             .iter()
@@ -63,152 +57,172 @@ async fn scrape_source_data(
             })
             .collect();
 
-        json_map.insert(
-            "_meerkat_meta".to_string(),
-            serde_json::json!({
-                "source": path,
-                "csv": {
-                    "row_index": row_index,
-                    "byte_offset": byte_offset,
-                }
-            }),
-        );
+        json_map.insert("_meerkat_meta".to_string(), serde_json::json!({
+            "source": path,
+            "csv": { "row_index": row_index, "byte_offset": byte_offset },
+        }));
 
-        let json: serde_json::Value = json_map.into();
-
-        bar.set_position(record.position().unwrap().byte());
+        bar.set_position(byte_offset);
         row_index = row_index.saturating_add(1);
 
+        let json = serde_json::Value::Object(json_map);
         if tx.broadcast(json.clone()).await.is_err() {
-            let mut backoff = 1;
+            let mut backoff = 1u64;
             while tx.try_broadcast(json.clone()).is_err() {
-                error!("Failed to broadcast from {}", path);
-                tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
+                error!("Failed to broadcast from {path}");
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(64);
             }
         }
     }
 }
 
+fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+    let base: chrono::DateTime<chrono::Utc> =
+        chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap().into();
+    let meta = content.get("_meerkat_meta");
+    let source = meta.and_then(|m| m.get("source")).and_then(|v| v.as_str()).unwrap_or("");
+
+    // FNV-1a 64-bit hash for a per-file time offset
+    let hash = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+
+    let csv = meta.and_then(|m| m.get("csv"));
+    let row_millis = csv
+        .and_then(|c| c.get("byte_offset").or_else(|| c.get("row_index")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) % 86_400_000;
+
+    base + chrono::Duration::seconds((hash % 86_400) as i64)
+        + chrono::Duration::milliseconds(row_millis as i64)
+}
+
 /// Ensures `content` has a normalized RFC3339 `timestamp` field.
-/// Falls back to a deterministic synthetic timestamp derived from `_meerkat_meta`.
 fn handle_timestamp(content: &mut serde_json::Value) {
-    fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
-        let base = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let meta = content.get("_meerkat_meta");
-
-        let source = meta
-            .and_then(|m| m.get("source"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown_source");
-
-        // FNV-1a 64-bit hash of source path for per-file offset
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for b in source.as_bytes() {
-            hash ^= *b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let source_offset = chrono::Duration::seconds((hash % 86_400) as i64);
-
-        let csv = meta.and_then(|m| m.get("csv"));
-        let row_millis = csv
-            .and_then(|c| c.get("byte_offset"))
-            .or_else(|| csv.and_then(|c| c.get("row_index")))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            % 86_400_000;
-        let row_offset = chrono::Duration::milliseconds(row_millis as i64);
-
-        base + source_offset + row_offset
-    }
-
-    // Compute fallback before taking mutable borrow of content
     let fallback = synthetic_timestamp(content);
-
     if let serde_json::Value::Object(ref mut map) = *content {
-        let parsed: Option<chrono::DateTime<chrono::Utc>> = match map.get("timestamp") {
+        let parsed = match map.get("timestamp") {
             Some(serde_json::Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
                 .ok()
                 .map(|dt| dt.with_timezone(&chrono::Utc)),
             Some(serde_json::Value::Number(n)) => n
                 .as_i64()
-                .and_then(|t| chrono::Utc.timestamp_opt(t, 0).single()),
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
             _ => None,
         };
-        map.insert(
-            "timestamp".to_string(),
-            parsed.unwrap_or(fallback).to_rfc3339().into(),
-        );
+        map.insert("timestamp".to_string(), parsed.unwrap_or(fallback).to_rfc3339().into());
     }
 }
 
 async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
     let vertex_id = get_node_id(vertex, "id");
-    let mut content = vertex.get("content").unwrap().clone();
+    let mut content = vertex["content"].clone();
     handle_timestamp(&mut content);
 
-    let retry_strategy = ExponentialBackoff::from_millis(500)
-        .max_delay(std::time::Duration::from_secs(64))
+    let strategy = ExponentialBackoff::from_millis(500)
+        .max_delay(Duration::from_secs(64))
         .map(jitter)
         .take(10);
 
-    let result = Retry::spawn(retry_strategy, || async {
-        db.upsert(Resource::from(&vertex_id))
-            .merge(content.clone())
-            .await
-    })
-    .await;
-
-    if let Err(err) = result {
+    if let Err(err) = Retry::spawn(strategy, || async {
+        db.upsert(Resource::from(&vertex_id)).merge(content.clone()).await
+    }).await {
         error!("Failed to upsert vertex '{}': {}", vertex_id.to_sql(), err);
     }
 }
 
-async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
-    if let Some(vertices) = graph_data.get("vertices") {
-        let vertices = vertices.as_array().unwrap();
-        for vertex in vertices {
-            upsert_vertex(vertex, db).await;
-        }
+async fn process_graph(graph_data: &serde_json::Value, db: &Surreal<Any>) {
+    for vertex in graph_data["vertices"].as_array().into_iter().flatten() {
+        upsert_vertex(vertex, db).await;
     }
-}
-
-async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
-    if let Some(edges) = graph_data.get("edges") {
-        for edge in edges.as_array().unwrap() {
-            let from = get_node_id(edge, "from");
-            let to = get_node_id(edge, "to");
-            let id = get_node_id(edge.get("content").unwrap(), "id");
-            let direction = edge.get("direction").unwrap().as_str().unwrap();
-            let mut content = edge.get("content").unwrap().clone();
-            handle_timestamp(&mut content);
-            if let serde_json::Value::Object(ref mut map) = content {
-                map.remove("id");
-            }
-            let (from, to, id) = (from.to_sql(), to.to_sql(), id.to_sql());
-            let relation = format!("{from}{direction}{id}{direction}{to}");
-            let query = format!("RELATE {relation} CONTENT {content}");
-
-            if let Err(err) = db.query(&query).await {
-                error!("Failed to create edge {relation}: {err}");
-            }
+    for edge in graph_data["edges"].as_array().into_iter().flatten() {
+        let from = get_node_id(edge, "from").to_sql();
+        let to = get_node_id(edge, "to").to_sql();
+        let id = get_node_id(&edge["content"], "id").to_sql();
+        let direction = edge["direction"].as_str().unwrap();
+        let mut content = edge["content"].clone();
+        handle_timestamp(&mut content);
+        if let Some(m) = content.as_object_mut() { m.remove("id"); }
+        let relation = format!("{from}{direction}{id}{direction}{to}");
+        if let Err(err) = db.query(format!("RELATE {relation} CONTENT {content}")).await {
+            error!("Failed to create edge {relation}: {err}");
         }
     }
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
-    let mut resolved_path = path.to_string();
-    if let Some(value) = variables.get(&resolved_path) {
-        resolved_path = value.clone();
+    let p = variables.get(path).cloned().unwrap_or_else(|| path.to_string());
+    match p.strip_prefix('~') {
+        Some(rest) => {
+            let suffix = rest.to_string();
+            dirs::home_dir().map_or(p, |h| format!("{}{suffix}", h.display()))
+        }
+        None => p,
     }
-    if resolved_path.starts_with("~") {
-        if let Some(home_dir) = dirs::home_dir() {
-            resolved_path = resolved_path.replacen("~", home_dir.to_str().unwrap(), 1);
+}
+
+fn format_line(value: &serde_json::Value, show_time: bool) -> String {
+    if show_time {
+        format!("[{}] {value}", chrono::Utc::now().format("%H:%M:%S%.3f"))
+    } else {
+        value.to_string()
+    }
+}
+
+async fn run_poller(
+    db: Surreal<Any>,
+    tables: Vec<String>,
+    stop: Arc<AtomicBool>,
+    match_count: Arc<AtomicUsize>,
+    mp: MultiProgress,
+    show_time: bool,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut versionstamps = vec![0u64; tables.len()];
+
+    loop {
+        ticker.tick().await;
+        if stop.load(Ordering::Relaxed) { break; }
+
+        for (i, table) in tables.iter().enumerate() {
+            let Ok(mut result) = db.query(format!(
+                "SHOW CHANGES FOR TABLE {table} SINCE {} LIMIT 1000",
+                versionstamps[i]
+            )).await else { continue };
+
+            let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
+            for row in &rows {
+                if let Some(vs) = row["versionstamp"].as_u64() {
+                    versionstamps[i] = vs + 1;
+                }
+                for change in row["changes"].as_array().into_iter().flatten() {
+                    let Some(obj) = change.get("update").and_then(|r| r.as_object()) else { continue };
+                    if !obj.contains_key("id") { continue; }
+                    let filtered: serde_json::Map<_, _> = obj.iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "id" | "in" | "out"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let output = serde_json::Value::Object(filtered);
+                    mp.suspend(|| println!("{}", format_line(&output, show_time)));
+                    match_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
-    resolved_path
+}
+
+fn parse_config(path: &str) -> Config {
+    let content = std::fs::read_to_string(path).expect("could not read file");
+    let no_comments = content.lines()
+        .filter_map(|line| {
+            let t = line.trim_end();
+            if t.trim_start().starts_with('#') { return None; }
+            Some(t.find('#').map_or(t, |p| &t[..p]))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_yaml::from_str(&no_comments).expect("Unable to parse config file")
 }
 
 /// Run the full pipeline: compile patterns, ingest CSV data, catch up, return results.
@@ -220,81 +234,53 @@ async fn run_pipeline(
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
         "[{percent}%] {bar:100} {decimal_bytes:>10}/{decimal_total_bytes:10} {msg}",
-    )
-    .unwrap()
-    .progress_chars("##-");
+    ).unwrap().progress_chars("##-");
+    let show_time = std::env::var("RUST_LOG").is_ok();
 
     let mut compilers = Vec::new();
     for pattern in &config.patterns {
         let compiler = PatternCompiler::new(&pattern.r#match).expect("Unable to compile pattern");
-        compiler
-            .execute(db)
-            .await
-            .expect("Unable to execute pattern DDL");
+        compiler.execute(db).await.expect("Unable to execute pattern DDL");
         compilers.push(compiler);
     }
 
     let mut handles = Vec::new();
-
-    for (path, group) in &config
-        .sources
-        .iter()
-        .chunk_by(|source| resolve_path(&source.path, variables))
-    {
+    for (path, group) in &config.sources.iter().chunk_by(|s| resolve_path(&s.path, variables)) {
         let sources: Vec<_> = group.collect();
         let counter = Arc::new(AtomicUsize::new(sources.len()));
         let notify = Arc::new(Notify::new());
-        let notify_reader = notify.clone();
-
         let (tx, rx) = async_broadcast::broadcast(100);
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .expect("Unable to read metadata");
-        let file_name = path.split('/').last().unwrap_or("unknown").to_string();
-        let bar = m
-            .add(ProgressBar::new(metadata.len()))
-            .with_message(file_name);
+        let metadata = tokio::fs::metadata(&path).await.expect("Unable to read metadata");
+        let bar = m.add(ProgressBar::new(metadata.len()))
+            .with_message(path.rsplit('/').next().unwrap_or("unknown").to_string());
         bar.set_style(style.clone());
 
-        let scrape_handle = tokio::spawn(async move {
-            scrape_source_data(path, tx, notify_reader, bar).await;
-        });
-        handles.push(scrape_handle);
+        let notify_r = notify.clone();
+        handles.push(tokio::spawn(async move {
+            scrape_source_data(path, tx, notify_r, bar).await;
+        }));
 
         for source in sources {
             let rx = rx.clone();
-            let notify_loader = notify.clone();
+            let notify_l = notify.clone();
             let counter = counter.clone();
             let source_code = source.format.load.clone();
-            let filter_condition = source.format.filter.clone();
-            let db_clone = db.clone();
+            let filter = source.format.filter.clone();
+            let db = db.clone();
 
             handles.push(tokio::spawn(async move {
-                let mut compiled_program = match ingest::CompiledProgram::new(
-                    &source_code,
-                    filter_condition.as_deref(),
-                ) {
-                    Ok(program) => program,
-                    Err(_) => {
-                        error!("failed to compile source code, exiting...");
-                        std::process::exit(1);
-                    }
+                let mut program = match ingest::CompiledProgram::new(&source_code, filter.as_deref()) {
+                    Ok(p) => p,
+                    Err(_) => { error!("failed to compile source code, exiting..."); std::process::exit(1); }
                 };
-
-                if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    notify_loader.notify_one();
-                }
+                if counter.fetch_sub(1, Ordering::SeqCst) == 1 { notify_l.notify_one(); }
 
                 let mut rx = rx;
-                while let Ok(message) = rx.recv().await {
-                    let wrapped_message = serde_json::json!({ "msg": message });
-                    match compiled_program.resolve(wrapped_message) {
-                        Ok(resolved_message) => {
-                            if let Some(graph_data) = resolved_message.get("_meerkat_") {
-                                process_vertices(graph_data, &db_clone).await;
-                                process_edges(graph_data, &db_clone).await;
-                            }
-                        }
+                while let Ok(msg) = rx.recv().await {
+                    match program.resolve(serde_json::json!({ "msg": msg })) {
+                        Ok(resolved) => if let Some(graph_data) = resolved.get("_meerkat_") {
+                            process_graph(graph_data, &db).await;
+                        },
                         Err(err) => error!("{err}"),
                     }
                 }
@@ -302,135 +288,45 @@ async fn run_pipeline(
         }
     }
 
-    // Collect action tables for changefeed polling
-    let action_tables: Vec<String> = compilers
-        .iter()
-        .flat_map(|c| c.action_tables())
-        .collect();
-
-    // Build output queries keyed by table (for printing changefeed results)
-    let result_queries: Vec<String> = compilers
-        .iter()
-        .flat_map(|c| c.action_tables().into_iter().map(|t| c.result_query(&t)))
-        .collect();
-
-    // Spawn a changefeed poller that prints new matches in real-time
-    let show_time = std::env::var("RUST_LOG").is_ok();
-    let poll_db = db.clone();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_clone = stop.clone();
+    let action_tables: Vec<_> = compilers.iter().flat_map(|c| c.action_tables()).collect();
     let match_count = Arc::new(AtomicUsize::new(0));
-    let match_count_clone = match_count.clone();
-    let mp = m.clone();
+    let stop = Arc::new(AtomicBool::new(false));
 
     let poller = if !action_tables.is_empty() {
-        let tables = action_tables.clone();
-        Some(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
-            // Track last versionstamp per table (start at 0)
-            let mut versionstamps: Vec<u64> = vec![0; tables.len()];
-
-            loop {
-                ticker.tick().await;
-                if stop_clone.load(Ordering::Relaxed) {
-                    break;
-                }
-                for (i, table) in tables.iter().enumerate() {
-                    let query = format!(
-                        "SHOW CHANGES FOR TABLE {table} SINCE {} LIMIT 1000",
-                        versionstamps[i]
-                    );
-                    let mut result = match poll_db.query(&query).await {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    };
-                    let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-                    for row in &rows {
-                        if let Some(vs) = row["versionstamp"].as_u64() {
-                            versionstamps[i] = vs + 1;
-                        }
-                        if let Some(changes) = row["changes"].as_array() {
-                            for change in changes {
-                                if let Some(record) = change.get("update") {
-                                    if let Some(obj) = record.as_object() {
-                                        // Skip table definition entries
-                                        if !obj.contains_key("id") {
-                                            continue;
-                                        }
-                                        // Strip internal fields, keep only content
-                                        let filtered: serde_json::Map<String, serde_json::Value> =
-                                            obj.iter()
-                                                .filter(|(k, _)| k.as_str() != "id" && k.as_str() != "in" && k.as_str() != "out")
-                                                .map(|(k, v)| (k.clone(), v.clone()))
-                                                .collect();
-                                        let output = serde_json::Value::Object(filtered);
-                                        let line = if show_time {
-                                            let now = chrono::Utc::now().format("%H:%M:%S%.3f");
-                                            format!("[{now}] {output}")
-                                        } else {
-                                            format!("{output}")
-                                        };
-                                        mp.suspend(|| println!("{line}"));
-                                        match_count_clone.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }))
+        let (db, tables, stp, mc, mp) = (db.clone(), action_tables.clone(), stop.clone(), match_count.clone(), m.clone());
+        Some(tokio::spawn(run_poller(db, tables, stp, mc, mp, show_time)))
     } else {
         None
     };
 
-    for handle in handles {
-        handle.await.expect("Task failed");
-    }
+    for h in handles { h.await.expect("Task failed"); }
 
-    // Catch up any matches missed by events (poller stays active to stream these too)
     for compiler in &compilers {
         compiler.catch_up(db).await.expect("Catch-up query failed");
     }
-
-    // Give the poller time to detect catch_up results via changefeed
-    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-    // Now stop the poller
+    tokio::time::sleep(Duration::from_secs(2)).await;
     stop.store(true, Ordering::Relaxed);
-    if let Some(poller) = poller {
-        poller.await.expect("Poller failed");
-    }
+    if let Some(p) = poller { p.await.expect("Poller failed"); }
 
-    // Final: print any matches the poller missed (e.g., from catch_up)
+    // Collect final results
+    let result_queries: Vec<_> = compilers.iter()
+        .flat_map(|c| c.action_tables().into_iter().map(|t| c.result_query(&t)))
+        .collect();
     let mut results = Vec::new();
-    for (i, query) in result_queries.iter().enumerate() {
-        let _ = i;
-        let mut result = db.query(query.as_str()).await.expect("Unable to query results");
-        let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-        results.extend(rows);
+    for query in &result_queries {
+        let mut r = db.query(query.as_str()).await.expect("Unable to query results");
+        results.extend(r.take::<Vec<serde_json::Value>>(0).unwrap_or_default());
     }
-    // Also gather no-action pattern results
     for compiler in &compilers {
         if compiler.action_tables().is_empty() {
-            let rows = compiler
-                .query_results(db)
-                .await
-                .expect("Unable to query results");
-            results.extend(rows);
+            results.extend(compiler.query_results(db).await.expect("Unable to query results"));
         }
     }
 
     let already = match_count.load(Ordering::Relaxed);
     if results.len() > already {
         for row in results.iter().skip(already) {
-            let line = if show_time {
-                let now = chrono::Utc::now().format("%H:%M:%S%.3f");
-                format!("[{now}] {row}")
-            } else {
-                format!("{row}")
-            };
-            m.suspend(|| println!("{line}"));
+            m.suspend(|| println!("{}", format_line(row, show_time)));
         }
     } else if results.is_empty() && already == 0 {
         m.suspend(|| println!("No matches found."));
@@ -439,59 +335,25 @@ async fn run_pipeline(
     results
 }
 
-fn parse_config(path: &str) -> Config {
-    let content = std::fs::read_to_string(path).expect("could not read file");
-    let no_comments: String = content
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_end();
-            if trimmed.trim_start().starts_with('#') {
-                None
-            } else if let Some(pos) = trimmed.find('#') {
-                Some(&trimmed[..pos])
-            } else {
-                Some(trimmed)
-            }
-        })
-        .collect::<Vec<&str>>()
-        .join("\n");
-    serde_yaml::from_str(&no_comments).expect("Unable to parse config file")
-}
-
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
-
     let cli = Cli::parse();
     if cli.config.is_empty() {
-        error!(
-            "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
-        );
+        error!("Error: config parameter is unset and no default config file found (meerkat.y[a]ml)");
         std::process::exit(1);
     }
 
     let config = parse_config(&cli.config);
-    let variables = cli.variable.iter().fold(HashMap::new(), |mut acc, var| {
-        if let Some((key, value)) = var.split_once('=') {
-            acc.insert(format!("${}", key), value.to_string());
-        }
-        acc
-    });
+    let variables: HashMap<_, _> = cli.variable.iter()
+        .filter_map(|v| v.split_once('=').map(|(k, val)| (format!("${k}"), val.to_string())))
+        .collect();
 
     let db = database::Database::new(
-        &cli.db_url,
-        cli.db_ns,
-        cli.db_name,
-        cli.db_user,
-        cli.db_password,
-    )
-    .await
-    .expect("Unable to connect to database")
-    .client;
+        &cli.db_url, cli.db_ns, cli.db_name, cli.db_user, cli.db_password,
+    ).await.expect("Unable to connect to database").client;
 
-    println!("Searching for patterns...");
-    println!();
-
+    println!("Searching for patterns...\n");
     run_pipeline(&config, &variables, &db).await;
 }
 
@@ -579,7 +441,6 @@ patterns:
 
         let results = run_pipeline(&config, &variables, &db).await;
 
-        // Clean up
         let _ = std::fs::remove_file(&csv_path);
 
         // Keanu (123) acted + directed both movies. Morgan (456) only acted.
