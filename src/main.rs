@@ -2,9 +2,7 @@ use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
 use crate::utils::get_node_id;
-use async_broadcast;
 use chrono::TimeZone;
-use dirs;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use pattern::compiler::PatternCompiler;
