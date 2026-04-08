@@ -75,8 +75,20 @@ impl CompiledProgram {
             "Error compiling program"
         })?;
 
-        if !program.warnings.is_empty() {
-            warn!("{:?}", program.warnings);
+        // Filter out VRL "unused result" warnings (code 900) for our custom
+        // side-effect functions (create_vertex, create_edges) which VRL doesn't
+        // recognize as having side effects.
+        let real_warnings: Vec<_> = program
+            .warnings
+            .into_iter()
+            .filter(|d| {
+                !(d.code == 900
+                    && d.message.contains("create_vertex")
+                    || d.message.contains("create_edges"))
+            })
+            .collect();
+        for w in &real_warnings {
+            warn!("{w:?}");
         }
 
         Ok(Self {

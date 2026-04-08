@@ -76,7 +76,6 @@ impl PatternMatcher {
 
         for action_str in action_strs {
             if let Some(captures) = action_regex.captures(action_str.as_bytes())? {
-                dbg!(&captures);
                 actions.push(ActionPattern {
                     from_alias: Self::get_capture(&captures, "from_alias").unwrap(),
                     edge: Self::get_capture(&captures, "edge").unwrap(),
