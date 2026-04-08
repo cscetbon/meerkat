@@ -54,22 +54,6 @@ impl PatternCompiler {
             ));
         }
 
-        // Explicit indexes needed — SurrealDB's internal KV structure does not
-        // auto-create B-tree indexes for WHERE queries on relation table fields.
-        let mut indexed = std::collections::HashSet::new();
-        for ep in &self.edge_patterns {
-            if indexed.insert(ep.edge.clone()) {
-                statements.push(format!(
-                    "DEFINE INDEX idx_{edge}_out ON {edge} FIELDS out",
-                    edge = ep.edge
-                ));
-                statements.push(format!(
-                    "DEFINE INDEX idx_{edge}_in ON {edge} FIELDS `in`",
-                    edge = ep.edge
-                ));
-            }
-        }
-
         // Only create events when there are actions to trigger
         if !self.actions.is_empty() {
             for (i, trigger_edge) in self.edge_patterns.iter().enumerate() {
@@ -478,6 +462,11 @@ impl PatternCompiler {
         }
     }
 
+    /// Compiles pattern checks using SurrealDB graph traversal (GraphEdgeScan).
+    ///
+    /// Convention: RELATE A->edge->B stores in=A, out=B
+    /// - A->edge->B_table  returns B-type records reachable from A (forward traversal)
+    /// - B<-edge<-A_table  returns A-type records reachable to B (reverse traversal)
     fn compile_checks(
         &self,
         alias_map: &mut HashMap<String, String>,
@@ -503,50 +492,49 @@ impl PatternCompiler {
 
         let edge = &self.edge_patterns[edge_idx];
         let (in_alias, out_alias) = Self::edge_alias_fields(edge);
+        // in = A side (v1 for Right), out = B side (v2 for Right)
+        let (in_table, out_table) = match edge.direction {
+            Direction::Right => (&edge.v1_table, &edge.v2_table),
+            Direction::Left => (&edge.v2_table, &edge.v1_table),
+        };
 
         let in_known = in_alias.is_some_and(|a| alias_map.contains_key(a));
         let out_known = out_alias.is_some_and(|a| alias_map.contains_key(a));
 
-        let mut where_parts = Vec::new();
-        if let Some(a) = out_alias {
-            if let Some(val) = alias_map.get(a) {
-                where_parts.push(format!("out = {val}"));
-            }
-        }
-        if let Some(a) = in_alias {
-            if let Some(val) = alias_map.get(a) {
-                where_parts.push(format!("`in` = {val}"));
-            }
-        }
-        if let Some(ref cond) = edge.conditions {
-            where_parts.push(cond.clone());
-        }
-        let where_clause = if where_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_parts.join(" AND "))
-        };
-
         if in_known && out_known {
+            // Both known: check existence via graph traversal
+            let in_val = alias_map.get(in_alias.unwrap()).unwrap().clone();
+            let out_val = alias_map.get(out_alias.unwrap()).unwrap().clone();
             let next = self.compile_checks(alias_map, &rest);
+            // A->edge->B_table contains B? (forward traversal from in-side)
             format!(
-                "IF array::len((SELECT * FROM {edge}{where_clause} LIMIT 1)) > 0 {{\n        {next}\n    }}",
+                "IF {out_val} IN {in_val}->{edge}->{out_table} {{\n        {next}\n    }}",
+                edge = edge.edge,
+            )
+        } else if !in_known && in_alias.is_some() {
+            // in unknown, out known: reverse traversal from out to find in values
+            let out_val = alias_map.get(out_alias.unwrap()).unwrap().clone();
+            let unknown_alias = in_alias.unwrap();
+            let var = format!("$alias_{unknown_alias}");
+            alias_map.insert(unknown_alias.to_string(), var.clone());
+            let next = self.compile_checks(alias_map, &rest);
+            // B<-edge<-A_table gives A values
+            format!(
+                "FOR {var} IN {out_val}<-{edge}<-{in_table} {{\n        \
+                     {next};\n    \
+                 }}",
                 edge = edge.edge,
             )
         } else {
-            let (unknown_alias, unknown_field) = if !in_known && in_alias.is_some() {
-                (in_alias.unwrap(), "`in`")
-            } else {
-                (out_alias.unwrap(), "out")
-            };
-
+            // out unknown, in known: forward traversal from in to find out values
+            let in_val = alias_map.get(in_alias.unwrap()).unwrap().clone();
+            let unknown_alias = out_alias.unwrap();
             let var = format!("$alias_{unknown_alias}");
             alias_map.insert(unknown_alias.to_string(), var.clone());
-
             let next = self.compile_checks(alias_map, &rest);
+            // A->edge->B_table gives B values
             format!(
-                "FOR $row_{edge_idx} IN (SELECT {unknown_field} as val FROM {edge}{where_clause}) {{\n        \
-                     LET {var} = $row_{edge_idx}.val;\n        \
+                "FOR {var} IN {in_val}->{edge}->{out_table} {{\n        \
                      {next};\n    \
                  }}",
                 edge = edge.edge,
@@ -593,14 +581,14 @@ mod tests {
         let statements = compiler.compile();
 
         assert!(statements.iter().any(|s| s.contains("DEFINE TABLE acted_and_directed CHANGEFEED")));
-        assert!(statements.iter().any(|s| s.contains("DEFINE INDEX") && s.contains("acted_in")));
-        assert!(statements.iter().any(|s| s.contains("DEFINE INDEX") && s.contains("directed")));
+        assert!(!statements.iter().any(|s| s.contains("DEFINE INDEX")));
 
         let events: Vec<_> = statements.iter().filter(|s| s.contains("DEFINE EVENT")).collect();
         assert_eq!(events.len(), 2);
         for evt in &events {
             assert!(evt.contains("RELATE"));
-            assert!(evt.contains("`in`"), "WHERE clauses must escape `in`");
+            // Should use graph traversal, not SELECT...WHERE
+            assert!(evt.contains("->") && evt.contains("IN "), "Events should use graph traversal");
         }
 
         println!("Generated statements:");
