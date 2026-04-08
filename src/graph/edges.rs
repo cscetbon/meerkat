@@ -154,40 +154,47 @@ impl Function for CreateEdges {
         "create_edges"
     }
 
+    fn usage(&self) -> &'static str {
+        "Creates graph edges between vertices in the meerkat graph."
+    }
+
+    fn category(&self) -> &'static str {
+        Category::Object.as_ref()
+    }
+
+    fn return_kind(&self) -> u16 {
+        kind::NULL
+    }
+
     fn parameters(&self) -> &'static [Parameter] {
-        &[Parameter {
-            keyword: "value",
-            kind: kind::BYTES,
-            required: true,
-        }]
+        const PARAMETERS: &[Parameter] = &[Parameter::required(
+            "value",
+            kind::BYTES,
+            "The edge specification string (e.g. '@from->edge->@to').",
+        )];
+        PARAMETERS
     }
 
     fn examples(&self) -> &'static [Example] {
         &[
-            Example {
+            example! {
                 title: "Missing left vertex",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     . = {"person": {"id": "2"}, "acted_in": {"id": "3"}}
                     create_edges("@movie<-acted_in<-@person")
                 "#},
                 result: Err("vertex @movie can't be found"),
             },
-            Example {
+            example! {
                 title: "Missing right vertex",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}}
                     create_edges("@movie<-acted_in<-@person")
                 "#},
                 result: Err("vertex @person can't be found"),
             },
-            Example {
+            example! {
                 title: "@movie<-acted_in<-@person",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}}
                     create_edges("@movie<-acted_in<-@person")
@@ -196,30 +203,24 @@ impl Function for CreateEdges {
                     "RELATE movie:1<-acted_in<-person:2 CONTENT {"id": ["1", "2"]}"
                 ]}"#),
             },
-            Example {
+            example! {
                 title: "failing @movie<-@acted_in<-@person",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}}
                     create_edges("@movie<-@acted_in<-@person")
                 "#},
                 result: Err("vertex @acted_in can't be found"),
             },
-            Example {
+            example! {
                 title: "@movie<-@acted_in<-@person",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {}}
                     create_edges("@movie<-acted_in<-@person")
                 "#},
                 result: Err("vertex @acted_in does not have an id"),
             },
-            Example {
-                title: "@movie<-@acted_in<-@person",
-                file: "",
-                line: 0,
+            example! {
+                title: "@movie<-@acted_in<-@person with id",
                 source: indoc! {r#"
                     . = {"movie": {"id": "1"}, "person": {"id": "2"}, "acted_in": {"id": "3"}}
                     create_edges("@movie<-acted_in<-@person")

@@ -69,37 +69,38 @@ impl Function for RecordId {
         "record_id"
     }
 
+    fn usage(&self) -> &'static str {
+        "Creates a SurrealDB record ID from a label and one or more key values."
+    }
+
+    fn category(&self) -> &'static str {
+        Category::Convert.as_ref()
+    }
+
+    fn return_kind(&self) -> u16 {
+        kind::OBJECT
+    }
+
     fn parameters(&self) -> &'static [Parameter] {
-        &[
-            Parameter {
-                keyword: "label",
-                kind: kind::BYTES,
-                required: true,
-            },
-            Parameter {
-                keyword: "ids",
-                kind: kind::ARRAY,
-                required: true,
-            },
-        ]
+        const PARAMETERS: &[Parameter] = &[
+            Parameter::required("label", kind::BYTES, "The record table/label name."),
+            Parameter::required("ids", kind::ARRAY, "Array of key values to form the record ID."),
+        ];
+        PARAMETERS
     }
 
     fn examples(&self) -> &'static [Example] {
         &[
-            Example {
+            example! {
                 title: "create a record_id with an id",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     .p1 = 123
                     .node.id = record_id("node", [.p1])
                 "#},
                 result: Ok(r#"{"p1": 123, "node": {"id": "node:123"}}"#),
             },
-            Example {
+            example! {
                 title: "create a record_id with multiple ids of same type",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     .p1 = 1
                     .p2 = 2
@@ -107,21 +108,17 @@ impl Function for RecordId {
                 "#},
                 result: Ok(r#"{"p1": 1, "p2": 2, "node": {"id": "node:[1, 2]"}}"#),
             },
-            Example {
-                title: "create a record_id with multiple ids of # types",
-                file: "",
-                line: 0,
+            example! {
+                title: "create a record_id with multiple ids of different types",
                 source: indoc! {r#"
                     .p1 = "a"
                     .p2 = 10
                     .node.id = record_id("node", [.p1, .p2])
                 "#},
-                result: Ok(r#"{"p1": "a", "p2": 10, "node": {"id": "node:["a", 10]"}}"#),
+                result: Ok(r#"{"p1": "a", "p2": 10, "node": {"id": "node:[\"a\", 10]"}}"#),
             },
-            Example {
+            example! {
                 title: "fail to create a record id with a non existing id",
-                file: "",
-                line: 0,
                 source: indoc! {r#"
                     .p1 = 10
                     .node.id = record_id("node", [.p1, .p2])
