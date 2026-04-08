@@ -43,11 +43,9 @@ impl PatternCompiler {
         })
     }
 
-    /// Generate all DEFINE statements (events + changefeed)
     pub fn compile(&self) -> Vec<String> {
         let mut statements = Vec::new();
 
-        // Enable CHANGEFEED on action result tables
         for action in &self.actions {
             statements.push(format!(
                 "DEFINE TABLE {table} CHANGEFEED 1h",
@@ -55,7 +53,6 @@ impl PatternCompiler {
             ));
         }
 
-        // For each edge in the pattern, generate a DEFINE EVENT on that edge table
         for (i, trigger_edge) in self.edge_patterns.iter().enumerate() {
             statements.push(self.compile_event(i, trigger_edge));
         }
@@ -63,7 +60,6 @@ impl PatternCompiler {
         statements
     }
 
-    /// Execute all compiled statements against the database
     pub async fn execute(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
         let statements = self.compile();
         for stmt in &statements {
@@ -74,7 +70,6 @@ impl PatternCompiler {
     }
 
     /// Run catch-up queries to find matches missed by concurrent event execution.
-    /// Call this after all edges have been ingested.
     pub async fn catch_up(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
         let query = self.compile_catch_up();
         debug!("Running catch-up: {}", query);
@@ -82,13 +77,10 @@ impl PatternCompiler {
         Ok(())
     }
 
-    /// Return the table names that actions create edges in (for CHANGEFEED consumption)
     pub fn result_tables(&self) -> Vec<String> {
         self.actions.iter().map(|a| a.edge.clone()).collect()
     }
 
-    /// Build SELECT expressions for querying result tables.
-    /// RecordId fields (id) are cast to strings for serialization.
     pub fn output_select_expr(&self) -> Vec<String> {
         self.outputs
             .iter()
@@ -104,8 +96,6 @@ impl PatternCompiler {
             .collect()
     }
 
-    /// Build LET statements to fetch output fields and a CONTENT clause using them.
-    /// Returns (let_lines, content_clause).
     fn compile_content(
         &self,
         alias_map: &HashMap<String, String>,
@@ -122,7 +112,6 @@ impl PatternCompiler {
                 .get(&output.alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in output", output.alias));
 
-            // Collect non-id fields that need fetching
             let fetch_fields: Vec<&str> = output
                 .fields
                 .iter()
@@ -155,7 +144,6 @@ impl PatternCompiler {
         (let_lines, content)
     }
 
-    /// Generate a catch-up query that scans the first edge table and checks all others.
     fn compile_catch_up(&self) -> String {
         let driver = &self.edge_patterns[0];
         let mut alias_map: HashMap<String, String> = HashMap::new();
@@ -202,15 +190,13 @@ impl PatternCompiler {
         )
     }
 
-    /// Assign alias variables from an edge record's in/out fields.
-    /// `source` is the record variable prefix (e.g. "$after" or "$row").
+    /// SurrealDB RELATE A->edge->B stores: in=A, out=B
     fn assign_edge_aliases(
         edge: &EdgePattern,
         source: &str,
         alias_map: &mut HashMap<String, String>,
         let_lines: &mut Vec<String>,
     ) {
-        // SurrealDB RELATE A->edge->B stores: in=A (source), out=B (target)
         let (v1_field, v2_field) = match edge.direction {
             Direction::Right => ("in", "out"),
             Direction::Left => ("out", "in"),
@@ -227,7 +213,6 @@ impl PatternCompiler {
         }
     }
 
-    /// Get the (in_alias, out_alias) for a check edge based on its direction.
     fn edge_alias_fields(edge: &EdgePattern) -> (Option<&str>, Option<&str>) {
         match edge.direction {
             Direction::Right => (
@@ -241,13 +226,6 @@ impl PatternCompiler {
         }
     }
 
-    /// Recursively generate SurrealQL that checks remaining edges and emits actions.
-    ///
-    /// For each edge:
-    /// - Both aliases known → existence check (IF empty, abort)
-    /// - One alias unknown → FOR loop to discover candidates, then recurse
-    ///
-    /// `abort` is "RETURN NONE" in events, "CONTINUE" inside FOR loops.
     fn compile_checks(
         &self,
         alias_map: &mut HashMap<String, String>,
@@ -344,9 +322,6 @@ impl PatternCompiler {
         }
     }
 
-    /// Generate the action RELATE statements with dedup check and output CONTENT.
-    /// Only creates the result edge if it doesn't already exist.
-    /// If deleted and conditions are met again, it will be recreated.
     fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
         let (content_lets, content) = self.compile_content(alias_map);
         let mut lines = content_lets;

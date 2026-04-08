@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
-use tracing::{debug, error};
+use tracing::error;
 
 mod cli;
 mod database;
@@ -36,25 +36,16 @@ async fn scrape_source_data(
     notify: Arc<Notify>,
     bar: ProgressBar,
 ) {
-    // Wait until all subscribers are ready (i.e., Notify is triggered)
-    debug!("Waiting on notified");
     notify.notified().await;
-    debug!("Got notified");
-    debug!("Opening file {path}");
 
     let file = tokio::fs::File::open(&path)
         .await
         .expect("Unable to open file");
-    debug!("File {} opened", path);
 
     let reader = tokio::io::BufReader::new(file);
     let mut rdr = csv_async::AsyncReader::from_reader(reader);
     let headers = rdr.headers().await.expect("Unable to read headers").clone();
 
-    // Deterministic per-row metadata:
-    // - source: the resolved file path for this reader task (unique per grouped ingestion)
-    // - csv.byte_offset: stable offset for a given file content and CSV parser behavior
-    // - csv.row_index: monotonically increasing within this reader task
     bar.set_position(headers.position().unwrap().byte());
     let mut records = rdr.into_records();
     let mut row_index: u64 = 0;
@@ -90,37 +81,23 @@ async fn scrape_source_data(
         row_index = row_index.saturating_add(1);
 
         if tx.broadcast(json.clone()).await.is_err() {
-            error!("Failed to send message, will retry");
             let mut backoff = 1;
             while tx.try_broadcast(json.clone()).is_err() {
-                error!("Failed to send message from {}", path);
+                error!("Failed to broadcast from {}", path);
                 tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(64); // Exponential backoff with a max of 64 seconds
+                backoff = (backoff * 2).min(64);
             }
         }
     }
-    debug!("Ending scrape_source_data process");
 }
 
+/// Ensures `content` has a normalized RFC3339 `timestamp` field.
+/// Falls back to a deterministic synthetic timestamp derived from `_meerkat_meta`.
 fn handle_timestamp(content: &mut serde_json::Value) {
-    fn deterministic_synthetic_timestamp_from_meta(
-        content: &serde_json::Value,
-    ) -> chrono::DateTime<chrono::Utc> {
-        // Build a deterministic timestamp based on ingestion metadata injected by `scrape_source_data`.
-        //
-        // Goal: identical replays of the same CSV produce identical timestamps (and therefore idempotent
-        // pre/post timestamp-based matching).
-        //
-        // Strategy:
-        // - Base epoch: 2020-01-01T00:00:00Z
-        // - Add a small per-source offset (hash of source path)
-        // - Add per-row offset based on csv.byte_offset (or row_index if byte_offset missing)
-        //
-        // NOTE: This does not attempt to preserve real-world event times; it provides a stable ordering key.
+    fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
         let base = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-
         let meta = content.get("_meerkat_meta");
 
         let source = meta
@@ -128,48 +105,30 @@ fn handle_timestamp(content: &mut serde_json::Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown_source");
 
-        // Simple deterministic hash (FNV-1a 64-bit) implemented inline to avoid new deps.
+        // FNV-1a 64-bit hash of source path for per-file offset
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in source.as_bytes() {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
+        let source_offset = chrono::Duration::seconds((hash % 86_400) as i64);
 
-        let source_offset_secs: i64 = (hash % 86_400) as i64; // <= 1 day
-
-        let byte_offset = meta
-            .and_then(|m| m.get("csv"))
+        let csv = meta.and_then(|m| m.get("csv"));
+        let row_millis = csv
             .and_then(|c| c.get("byte_offset"))
-            .and_then(|v| v.as_u64());
+            .or_else(|| csv.and_then(|c| c.get("row_index")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            % 86_400_000;
+        let row_offset = chrono::Duration::milliseconds(row_millis as i64);
 
-        let row_index = meta
-            .and_then(|m| m.get("csv"))
-            .and_then(|c| c.get("row_index"))
-            .and_then(|v| v.as_u64());
-
-        // Use byte_offset if present (more stable across filters), else fall back to row_index.
-        let row_offset_millis: i64 = if let Some(b) = byte_offset {
-            // spread by bytes; cap at ~24h worth of millis to avoid overflow or huge jumps
-            (b % 86_400_000) as i64
-        } else if let Some(i) = row_index {
-            (i % 86_400_000) as i64
-        } else {
-            0
-        };
-
-        base + chrono::Duration::seconds(source_offset_secs)
-            + chrono::Duration::milliseconds(row_offset_millis)
+        base + source_offset + row_offset
     }
 
-    // Compute fallback timestamp *before* taking a mutable borrow of `content` as a map,
-    // so we don't trip the borrow checker.
-    let synthetic = deterministic_synthetic_timestamp_from_meta(content);
+    // Compute fallback before taking mutable borrow of content
+    let fallback = synthetic_timestamp(content);
 
     if let serde_json::Value::Object(ref mut map) = *content {
-        // Normalize timestamp:
-        // - If `timestamp` is RFC3339 string: keep it (normalized via parse/format).
-        // - If `timestamp` is integer: treat as epoch seconds.
-        // - Otherwise: use deterministic synthetic timestamp from `_meerkat_meta`.
         let parsed: Option<chrono::DateTime<chrono::Utc>> = match map.get("timestamp") {
             Some(serde_json::Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
                 .ok()
@@ -179,9 +138,10 @@ fn handle_timestamp(content: &mut serde_json::Value) {
                 .and_then(|t| chrono::Utc.timestamp_opt(t, 0).single()),
             _ => None,
         };
-
-        let datetime = parsed.unwrap_or(synthetic);
-        map.insert("timestamp".to_string(), datetime.to_rfc3339().into());
+        map.insert(
+            "timestamp".to_string(),
+            parsed.unwrap_or(fallback).to_rfc3339().into(),
+        );
     }
 }
 
@@ -189,31 +149,21 @@ async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
     let vertex_id = get_node_id(vertex, "id");
     let mut content = vertex.get("content").unwrap().clone();
     handle_timestamp(&mut content);
-    debug!("Upserting Vertex {} with content {}", vertex_id, content);
 
     let retry_strategy = ExponentialBackoff::from_millis(500)
         .max_delay(std::time::Duration::from_secs(64))
-        .map(jitter) // Add jitter to avoid thundering herd problem
+        .map(jitter)
         .take(10);
 
     let result = Retry::spawn(retry_strategy, || async {
-        debug!(
-            "Attempting to upsert Vertex {} with content {}",
-            vertex_id, content
-        );
         db.upsert(Resource::from(&vertex_id))
             .merge(content.clone())
             .await
     })
     .await;
 
-    match result {
-        Ok(_) => {
-            debug!("Vertex updated successfully: {}", vertex_id);
-        }
-        Err(err) => {
-            error!("Failed to update vertex '{}': {}", vertex_id, err);
-        }
+    if let Err(err) = result {
+        error!("Failed to upsert vertex '{}': {}", vertex_id, err);
     }
 }
 
@@ -229,7 +179,6 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
 async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(edges) = graph_data.get("edges") {
         for edge in edges.as_array().unwrap() {
-            debug!("Edge: {:?}", edge);
             let from = get_node_id(edge, "from");
             let to = get_node_id(edge, "to");
             let id = get_node_id(edge.get("content").unwrap(), "id");
@@ -239,18 +188,11 @@ async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
             if let serde_json::Value::Object(ref mut map) = content {
                 map.remove("id");
             }
-            debug!("Upserting Edge {} with content {}", id, content);
             let relation = format!("{from}{direction}{id}{direction}{to}");
             let query = format!("RELATE {relation} CONTENT {content}");
-            debug!("Query: {}", query);
 
-            match db.query(&query).await {
-                Ok(_) => {
-                    debug!("Edge created successfully: {relation}");
-                }
-                Err(err) => {
-                    error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
-                }
+            if let Err(err) = db.query(&query).await {
+                error!("Failed to create edge {relation}: {err}");
             }
         }
     }
@@ -266,8 +208,6 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
             resolved_path = resolved_path.replacen("~", home_dir.to_str().unwrap(), 1);
         }
     }
-    debug!("\nPath {} replaced with {}", path, resolved_path);
-
     resolved_path
 }
 

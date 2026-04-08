@@ -4,15 +4,6 @@ pub enum Direction {
     Right,
 }
 
-impl ToString for Direction {
-    fn to_string(&self) -> String {
-        match self {
-            Direction::Left => "<-".to_string(),
-            Direction::Right => "->".to_string(),
-        }
-    }
-}
-
 impl From<String> for Direction {
     fn from(s: String) -> Self {
         match s.as_str() {

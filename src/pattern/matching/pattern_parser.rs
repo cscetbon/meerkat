@@ -14,7 +14,6 @@ impl PatternMatcher {
 
     pub(crate) fn parse_patterns(pattern_strs: &[String]) -> Result<Vec<Pattern>, Box<dyn Error>> {
         let mut patterns = Vec::new();
-        // TODO: allow to alias an edge as well
         let edge_pattern_regex = Regex::new(
             r#"(?x)
                (?:(?P<v1_alias>\w+):)?
@@ -63,7 +62,6 @@ impl PatternMatcher {
     pub(crate) fn parse_actions(
         action_strs: &[String],
     ) -> Result<Vec<ActionPattern>, Box<dyn Error>> {
-        // p->acted_and_directed->m
         let mut actions = Vec::new();
         let action_regex = Regex::new(
             r#"(?x)
@@ -96,14 +94,12 @@ impl PatternMatcher {
             )));
         }
         if output_strs.is_empty() {
-            //TODO we return all captured aliases in this case
             return Err(Box::new(PatternMatcherError::ParseError(
                 "At least one output line is required".to_string(),
             )));
         }
 
         let output_str = &output_strs[0];
-        // m as movieId, m.title as movie, p as personId, p.name as actor
         let output_regex =
             Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
 
