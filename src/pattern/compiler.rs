@@ -344,19 +344,26 @@ impl PatternCompiler {
         }
     }
 
-    /// Generate the action RELATE statements with output CONTENT.
+    /// Generate the action RELATE statements with dedup check and output CONTENT.
+    /// Only creates the result edge if it doesn't already exist.
+    /// If deleted and conditions are met again, it will be recreated.
     fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
         let (content_lets, content) = self.compile_content(alias_map);
         let mut lines = content_lets;
-        for action in &self.actions {
+        for (i, action) in self.actions.iter().enumerate() {
             let from_val = alias_map
                 .get(&action.from_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
             let to_val = alias_map
                 .get(&action.to_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
+            // Skip if this match was already recorded
             lines.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
+                "LET $exists_{i} = (SELECT * FROM {edge} WHERE in = {from_val} AND out = {to_val} LIMIT 1)",
+                edge = action.edge,
+            ));
+            lines.push(format!(
+                "IF array::len($exists_{i}) == 0 {{ RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content} }}",
                 edge = action.edge,
             ));
         }
@@ -889,5 +896,74 @@ mod tests {
             count_results(&db, "acted_and_directed").await, 0,
             "Different person for acted_in vs directed should not match"
         );
+    }
+
+    #[tokio::test]
+    async fn test_no_duplicate_on_retrigger() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        db.query("RELATE person:1->directed->movie:1").await.unwrap();
+
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1);
+
+        // Run catch-up again — should NOT create a duplicate
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1, "Catch-up should be idempotent");
+
+        // Create another acted_in edge (update scenario) — event fires but should not duplicate
+        db.query("RELATE person:1->acted_in->movie:1 SET role = 'updated'").await.unwrap();
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1, "Update should not create duplicate");
+    }
+
+    #[tokio::test]
+    async fn test_recreate_after_delete() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        db.query("RELATE person:1->directed->movie:1").await.unwrap();
+
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1);
+
+        // Delete the result edge
+        db.query("DELETE acted_and_directed").await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 0);
+
+        // Catch-up should recreate it since source edges still exist
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1, "Should be recreated after delete");
     }
 }
