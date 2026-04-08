@@ -155,224 +155,212 @@ impl PatternCompiler {
         (let_lines, content)
     }
 
-    /// Generate a catch-up query that finds all pattern instances by scanning edges.
-    /// Uses the first edge as the driver and checks all other edges exist.
+    /// Generate a catch-up query that scans the first edge table and checks all others.
     fn compile_catch_up(&self) -> String {
         let driver = &self.edge_patterns[0];
-
-        // Build alias variable assignments from the driver edge's in/out
         let mut alias_map: HashMap<String, String> = HashMap::new();
         let mut let_lines: Vec<String> = Vec::new();
 
-        let assign = |alias: &str, field: &str, map: &mut HashMap<String, String>, lets: &mut Vec<String>| {
-            let var = format!("$cu_{alias}");
-            lets.push(format!("LET {var} = $row.{field}"));
-            map.insert(alias.to_string(), var);
-        };
+        Self::assign_edge_aliases(driver, "$row", &mut alias_map, &mut let_lines);
 
-        // SurrealDB RELATE A->edge->B stores: in=A (source), out=B (target)
-        match driver.direction {
-            Direction::Right => {
-                if let Some(ref a) = driver.v1_alias_info.alias {
-                    assign(a, "in", &mut alias_map, &mut let_lines);
-                }
-                if let Some(ref a) = driver.v2_alias_info.alias {
-                    assign(a, "out", &mut alias_map, &mut let_lines);
-                }
-            }
-            Direction::Left => {
-                if let Some(ref a) = driver.v1_alias_info.alias {
-                    assign(a, "out", &mut alias_map, &mut let_lines);
-                }
-                if let Some(ref a) = driver.v2_alias_info.alias {
-                    assign(a, "in", &mut alias_map, &mut let_lines);
-                }
-            }
-        }
+        let remaining: Vec<usize> = (1..self.edge_patterns.len()).collect();
+        let checks = self.compile_checks(&mut alias_map, &remaining, "CONTINUE");
 
-        let mut inner_lines = let_lines;
+        let inner = [let_lines.join(";\n        "), checks]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(";\n        ");
 
-        // Check all other edges
-        for (j, check_edge) in self.edge_patterns.iter().enumerate() {
-            if j == 0 {
-                continue;
-            }
-
-            // SurrealDB: in=source(v1 for ->), out=target(v2 for ->)
-            let (in_alias, out_alias) = match check_edge.direction {
-                Direction::Right => (
-                    check_edge.v1_alias_info.alias.as_ref(),
-                    check_edge.v2_alias_info.alias.as_ref(),
-                ),
-                Direction::Left => (
-                    check_edge.v2_alias_info.alias.as_ref(),
-                    check_edge.v1_alias_info.alias.as_ref(),
-                ),
-            };
-
-            let mut where_parts = Vec::new();
-            if let Some(oa) = out_alias {
-                if let Some(val) = alias_map.get(oa) {
-                    where_parts.push(format!("out = {val}"));
-                }
-            }
-            if let Some(ia) = in_alias {
-                if let Some(val) = alias_map.get(ia) {
-                    where_parts.push(format!("in = {val}"));
-                }
-            }
-            if let Some(ref cond) = check_edge.conditions {
-                where_parts.push(cond.clone());
-            }
-
-            let wc = if where_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", where_parts.join(" AND "))
-            };
-
-            inner_lines.push(format!(
-                "LET $chk_{j} = (SELECT * FROM {edge}{wc})",
-                edge = check_edge.edge,
-            ));
-            inner_lines.push(format!("IF array::len($chk_{j}) == 0 {{ CONTINUE }}"));
-        }
-
-        // Fetch output fields and actions with deterministic IDs
-        let (content_lets, content) = self.compile_content(&alias_map);
-        inner_lines.extend(content_lets);
-        for action in &self.actions {
-            let from_val = alias_map.get(&action.from_alias).unwrap();
-            let to_val = alias_map.get(&action.to_alias).unwrap();
-            inner_lines.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
-                edge = action.edge,
-            ));
-        }
-
-        let inner = inner_lines.join(";\n        ");
         format!(
-            "FOR $row IN (SELECT in, out FROM {driver_table}) {{\n        {inner};\n    }}",
-            driver_table = driver.edge,
+            "FOR $row IN (SELECT in, out FROM {table}) {{\n        {inner};\n    }}",
+            table = driver.edge,
         )
     }
 
     fn compile_event(&self, trigger_index: usize, trigger_edge: &EdgePattern) -> String {
-        // Build alias map: alias_name -> $var_name (local variable)
-        //
-        // Direction semantics:
-        //   Right (->): RELATE v1->edge->v2, so $after.in = v1, $after.out = v2
-        //   Left  (<-): equiv RELATE v2->edge->v1, so $after.in = v2, $after.out = v1
-        //
-        // We assign $after.out/$after.in to named variables to avoid SurrealDB parser
-        // confusing "$var.out->edge" (property access + arrow) with graph traversal.
         let mut alias_map: HashMap<String, String> = HashMap::new();
         let mut let_lines: Vec<String> = Vec::new();
 
-        let assign_alias =
-            |alias: &str, field: &str, alias_map: &mut HashMap<String, String>, let_lines: &mut Vec<String>| {
-                let var_name = format!("$alias_{alias}");
-                let_lines.push(format!("LET {var_name} = $after.{field}"));
-                alias_map.insert(alias.to_string(), var_name);
-            };
+        Self::assign_edge_aliases(trigger_edge, "$after", &mut alias_map, &mut let_lines);
 
-        // SurrealDB RELATE A->edge->B stores: in=A (source), out=B (target)
-        match trigger_edge.direction {
-            Direction::Right => {
-                if let Some(ref alias) = trigger_edge.v1_alias_info.alias {
-                    assign_alias(alias, "in", &mut alias_map, &mut let_lines);
-                }
-                if let Some(ref alias) = trigger_edge.v2_alias_info.alias {
-                    assign_alias(alias, "out", &mut alias_map, &mut let_lines);
-                }
-            }
-            Direction::Left => {
-                if let Some(ref alias) = trigger_edge.v1_alias_info.alias {
-                    assign_alias(alias, "out", &mut alias_map, &mut let_lines);
-                }
-                if let Some(ref alias) = trigger_edge.v2_alias_info.alias {
-                    assign_alias(alias, "in", &mut alias_map, &mut let_lines);
-                }
-            }
-        }
+        let remaining: Vec<usize> = (0..self.edge_patterns.len())
+            .filter(|&i| i != trigger_index)
+            .collect();
+        let checks = self.compile_checks(&mut alias_map, &remaining, "RETURN NONE");
 
-        // Build check queries for every other edge in the pattern
-        let mut body_lines: Vec<String> = let_lines;
-
-        for (j, check_edge) in self.edge_patterns.iter().enumerate() {
-            if j == trigger_index {
-                continue;
-            }
-
-            // SurrealDB: in=source(v1 for ->), out=target(v2 for ->)
-            let (in_alias, out_alias) = match check_edge.direction {
-                Direction::Right => (
-                    check_edge.v1_alias_info.alias.as_ref(),
-                    check_edge.v2_alias_info.alias.as_ref(),
-                ),
-                Direction::Left => (
-                    check_edge.v2_alias_info.alias.as_ref(),
-                    check_edge.v1_alias_info.alias.as_ref(),
-                ),
-            };
-
-            let mut where_parts = Vec::new();
-
-            if let Some(out_alias) = out_alias {
-                if let Some(val) = alias_map.get(out_alias) {
-                    where_parts.push(format!("out = {val}"));
-                }
-            }
-
-            if let Some(in_alias) = in_alias {
-                if let Some(val) = alias_map.get(in_alias) {
-                    where_parts.push(format!("in = {val}"));
-                }
-            }
-
-            if let Some(ref cond) = check_edge.conditions {
-                where_parts.push(cond.clone());
-            }
-
-            let where_clause = if where_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", where_parts.join(" AND "))
-            };
-
-            body_lines.push(format!(
-                "LET $check_{j} = (SELECT * FROM {edge}{where_clause})",
-                edge = check_edge.edge,
-            ));
-            body_lines.push(format!("IF array::len($check_{j}) == 0 {{ RETURN NONE }}"));
-        }
-
-        // Fetch output fields and build action RELATE statements
-        let (content_lets, content) = self.compile_content(&alias_map);
-        body_lines.extend(content_lets);
-        for action in &self.actions {
-            let from_val = alias_map
-                .get(&action.from_alias)
-                .cloned()
-                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
-            let to_val = alias_map
-                .get(&action.to_alias)
-                .cloned()
-                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
-
-            body_lines.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
-                edge = action.edge,
-            ));
-        }
-
-        let body = body_lines.join(";\n        ");
+        let body = [let_lines.join(";\n        "), checks]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(";\n        ");
 
         format!(
             "DEFINE EVENT pattern_check_{idx} ON TABLE {table} WHEN $event = \"CREATE\" THEN {{\n        {body};\n    }}",
             idx = trigger_index,
             table = trigger_edge.edge,
         )
+    }
+
+    /// Assign alias variables from an edge record's in/out fields.
+    /// `source` is the record variable prefix (e.g. "$after" or "$row").
+    fn assign_edge_aliases(
+        edge: &EdgePattern,
+        source: &str,
+        alias_map: &mut HashMap<String, String>,
+        let_lines: &mut Vec<String>,
+    ) {
+        // SurrealDB RELATE A->edge->B stores: in=A (source), out=B (target)
+        let (v1_field, v2_field) = match edge.direction {
+            Direction::Right => ("in", "out"),
+            Direction::Left => ("out", "in"),
+        };
+        if let Some(ref a) = edge.v1_alias_info.alias {
+            let var = format!("$alias_{a}");
+            let_lines.push(format!("LET {var} = {source}.{v1_field}"));
+            alias_map.insert(a.clone(), var);
+        }
+        if let Some(ref a) = edge.v2_alias_info.alias {
+            let var = format!("$alias_{a}");
+            let_lines.push(format!("LET {var} = {source}.{v2_field}"));
+            alias_map.insert(a.clone(), var);
+        }
+    }
+
+    /// Get the (in_alias, out_alias) for a check edge based on its direction.
+    fn edge_alias_fields(edge: &EdgePattern) -> (Option<&str>, Option<&str>) {
+        match edge.direction {
+            Direction::Right => (
+                edge.v1_alias_info.alias.as_deref(),
+                edge.v2_alias_info.alias.as_deref(),
+            ),
+            Direction::Left => (
+                edge.v2_alias_info.alias.as_deref(),
+                edge.v1_alias_info.alias.as_deref(),
+            ),
+        }
+    }
+
+    /// Recursively generate SurrealQL that checks remaining edges and emits actions.
+    ///
+    /// For each edge:
+    /// - Both aliases known → existence check (IF empty, abort)
+    /// - One alias unknown → FOR loop to discover candidates, then recurse
+    ///
+    /// `abort` is "RETURN NONE" in events, "CONTINUE" inside FOR loops.
+    fn compile_checks(
+        &self,
+        alias_map: &mut HashMap<String, String>,
+        remaining: &[usize],
+        abort: &str,
+    ) -> String {
+        if remaining.is_empty() {
+            return self.compile_action(alias_map);
+        }
+
+        // Find the first edge that has at least one known alias
+        let (pos, &edge_idx) = remaining
+            .iter()
+            .enumerate()
+            .find(|&(_, &idx)| {
+                let (in_a, out_a) = Self::edge_alias_fields(&self.edge_patterns[idx]);
+                let in_known = in_a.is_some_and(|a| alias_map.contains_key(a));
+                let out_known = out_a.is_some_and(|a| alias_map.contains_key(a));
+                in_known || out_known
+            })
+            .expect("Pattern has disconnected edges — no resolvable edge found");
+
+        let mut rest: Vec<usize> = remaining.to_vec();
+        rest.remove(pos);
+
+        let edge = &self.edge_patterns[edge_idx];
+        let (in_alias, out_alias) = Self::edge_alias_fields(edge);
+
+        let in_known = in_alias.is_some_and(|a| alias_map.contains_key(a));
+        let out_known = out_alias.is_some_and(|a| alias_map.contains_key(a));
+
+        let mut where_parts = Vec::new();
+        if let Some(a) = out_alias {
+            if let Some(val) = alias_map.get(a) {
+                where_parts.push(format!("out = {val}"));
+            }
+        }
+        if let Some(a) = in_alias {
+            if let Some(val) = alias_map.get(a) {
+                where_parts.push(format!("in = {val}"));
+            }
+        }
+        if let Some(ref cond) = edge.conditions {
+            where_parts.push(cond.clone());
+        }
+        let where_clause = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_parts.join(" AND "))
+        };
+
+        if in_known && out_known {
+            // Both known: existence check
+            let check = format!(
+                "LET $chk_{edge_idx} = (SELECT * FROM {edge}{where_clause});\n        \
+                 IF array::len($chk_{edge_idx}) == 0 {{ {abort} }}",
+                edge = edge.edge,
+            );
+            let next = self.compile_checks(alias_map, &rest, abort);
+            if next.is_empty() {
+                check
+            } else {
+                format!("{check};\n        {next}")
+            }
+        } else {
+            // One unknown: discover via FOR loop
+            let (unknown_alias, unknown_field) = if !in_known && in_alias.is_some() {
+                (in_alias.unwrap(), "in")
+            } else {
+                (out_alias.unwrap(), "out")
+            };
+
+            let var = format!("$alias_{unknown_alias}");
+            alias_map.insert(unknown_alias.to_string(), var.clone());
+
+            // Inside the FOR loop, abort becomes CONTINUE (skip this candidate)
+            let inner = self.compile_checks(alias_map, &rest, "CONTINUE");
+            let inner_block = if inner.is_empty() {
+                self.compile_action(alias_map)
+            } else {
+                inner
+            };
+
+            // Clean up alias_map so sibling branches don't see this discovery
+            // (not needed here since we consume `rest`, but good practice)
+
+            format!(
+                "FOR $row_{edge_idx} IN (SELECT {unknown_field} as val FROM {edge}{where_clause}) {{\n        \
+                     LET {var} = $row_{edge_idx}.val;\n        \
+                     {inner_block};\n    \
+                 }}",
+                edge = edge.edge,
+            )
+        }
+    }
+
+    /// Generate the action RELATE statements with output CONTENT.
+    fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
+        let (content_lets, content) = self.compile_content(alias_map);
+        let mut lines = content_lets;
+        for action in &self.actions {
+            let from_val = alias_map
+                .get(&action.from_alias)
+                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
+            let to_val = alias_map
+                .get(&action.to_alias)
+                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
+            lines.push(format!(
+                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
+                edge = action.edge,
+            ));
+        }
+        lines.join(";\n        ")
     }
 }
 
@@ -810,4 +798,96 @@ mod tests {
         assert_eq!(c_after, 2, "Catch-up should find all matches");
     }
 
+    #[tokio::test]
+    async fn test_three_edge_pattern() {
+        // 3-edge pattern: user rated a movie that was acted in AND directed by same person
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    u:user->has_rated->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        // Setup graph
+        db.query("CREATE user:1").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+        db.query("CREATE movie:2 SET title = 'Gran Torino'").await.unwrap();
+        db.query("CREATE person:1 SET name = 'Clint Eastwood'").await.unwrap();
+        db.query("CREATE person:2 SET name = 'Morgan Freeman'").await.unwrap();
+
+        // Person 1 acted in and directed movie 1
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        db.query("RELATE person:1->directed->movie:1").await.unwrap();
+
+        // Person 2 only acted in movie 1 (no directed)
+        db.query("RELATE person:2->acted_in->movie:1").await.unwrap();
+
+        // No matches yet — no user rating
+        assert_eq!(count_results(&db, "acted_and_directed").await, 0);
+
+        // User rates movie 1 — should trigger match for person:1 (acted + directed)
+        // but NOT person:2 (only acted, not directed)
+        db.query("RELATE user:1->has_rated->movie:1").await.unwrap();
+
+        // Run catch-up to ensure all matches found
+        compiler.catch_up(&db).await.unwrap();
+
+        let c = count_results(&db, "acted_and_directed").await;
+        assert_eq!(c, 1, "Only person:1 acted AND directed movie:1");
+
+        // Verify output content
+        let mut r = db.query("SELECT movie, person FROM acted_and_directed").await.unwrap();
+        let rows: Vec<serde_json::Value> = r.take(0).unwrap();
+        assert_eq!(rows[0]["movie"], "Unforgiven");
+        assert_eq!(rows[0]["person"], "Clint Eastwood");
+    }
+
+    #[tokio::test]
+    async fn test_three_edge_no_false_positive() {
+        // Ensure 3-edge pattern doesn't match when the intermediate alias (p) is different
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    u:user->has_rated->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE user:1").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'X'").await.unwrap();
+        db.query("CREATE person:1 SET name = 'Actor'").await.unwrap();
+        db.query("CREATE person:2 SET name = 'Director'").await.unwrap();
+
+        // Person 1 acted in movie 1, Person 2 directed movie 1
+        // Different people — should NOT match
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        db.query("RELATE person:2->directed->movie:1").await.unwrap();
+        db.query("RELATE user:1->has_rated->movie:1").await.unwrap();
+
+        compiler.catch_up(&db).await.unwrap();
+
+        assert_eq!(
+            count_results(&db, "acted_and_directed").await, 0,
+            "Different person for acted_in vs directed should not match"
+        );
+    }
 }
