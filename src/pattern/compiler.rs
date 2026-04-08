@@ -49,9 +49,25 @@ impl PatternCompiler {
 
         for action in &self.actions {
             statements.push(format!(
-                "DEFINE TABLE {table} CHANGEFEED 1h",
+                "DEFINE TABLE {table} CHANGEFEED 15m",
                 table = action.edge
             ));
+        }
+
+        // Explicit indexes needed — SurrealDB's internal KV structure does not
+        // auto-create B-tree indexes for WHERE queries on relation table fields.
+        let mut indexed = std::collections::HashSet::new();
+        for ep in &self.edge_patterns {
+            if indexed.insert(ep.edge.clone()) {
+                statements.push(format!(
+                    "DEFINE INDEX idx_{edge}_out ON {edge} FIELDS out",
+                    edge = ep.edge
+                ));
+                statements.push(format!(
+                    "DEFINE INDEX idx_{edge}_in ON {edge} FIELDS `in`",
+                    edge = ep.edge
+                ));
+            }
         }
 
         // Only create events when there are actions to trigger
@@ -83,6 +99,7 @@ impl PatternCompiler {
             return Ok(());
         }
 
+        let v1_indexes = Self::build_edge_indexes(&edge_rows);
         let action_query = self.compile_action_query();
 
         for (v1, v2) in &edge_rows[0] {
@@ -94,9 +111,11 @@ impl PatternCompiler {
                 alias_values.insert(a.clone(), v2.clone());
             }
 
-            if self.check_remaining_edges(&edge_rows, &alias_values, 1) {
+            if let Some(full_aliases) =
+                self.find_match(&edge_rows, &v1_indexes, &alias_values, 1)
+            {
                 let mut query = db.query(&action_query);
-                for (alias, id) in &alias_values {
+                for (alias, id) in &full_aliases {
                     query = query.bind((format!("alias_{alias}"), id.clone()));
                 }
                 query.await?;
@@ -132,6 +151,7 @@ impl PatternCompiler {
             return Ok(vec![]);
         }
 
+        let v1_indexes = Self::build_edge_indexes(&edge_rows);
         let mut results = Vec::new();
         for (v1, v2) in &edge_rows[0] {
             let mut alias_values: HashMap<String, RecordId> = HashMap::new();
@@ -142,8 +162,10 @@ impl PatternCompiler {
                 alias_values.insert(a.clone(), v2.clone());
             }
 
-            if self.check_remaining_edges(&edge_rows, &alias_values, 1) {
-                let row = self.fetch_match_output(db, &alias_values).await?;
+            if let Some(full_aliases) =
+                self.find_match(&edge_rows, &v1_indexes, &alias_values, 1)
+            {
+                let row = self.fetch_match_output(db, &full_aliases).await?;
                 results.push(row);
             }
         }
@@ -220,19 +242,63 @@ impl PatternCompiler {
         Ok(row.unwrap_or(serde_json::Value::Null))
     }
 
-    fn check_remaining_edges(
+    /// Build indexes on edge_rows for fast join lookups.
+    /// Returns a HashMap keyed by v1 for each edge table (for filtering by known alias).
+    fn build_edge_indexes(
+        edge_rows: &[Vec<(RecordId, RecordId)>],
+    ) -> Vec<HashMap<RecordId, Vec<RecordId>>> {
+        edge_rows
+            .iter()
+            .map(|rows| {
+                let mut idx: HashMap<RecordId, Vec<RecordId>> = HashMap::new();
+                for (v1, v2) in rows {
+                    idx.entry(v1.clone()).or_default().push(v2.clone());
+                }
+                idx
+            })
+            .collect()
+    }
+
+    /// Returns the completed alias map if a full match is found, or None.
+    /// Uses v1_index for O(1) lookups when v1 alias is known.
+    fn find_match(
         &self,
         edge_rows: &[Vec<(RecordId, RecordId)>],
+        v1_indexes: &[HashMap<RecordId, Vec<RecordId>>],
         aliases: &HashMap<String, RecordId>,
         from: usize,
-    ) -> bool {
+    ) -> Option<HashMap<String, RecordId>> {
         if from >= self.edge_patterns.len() {
-            return true;
+            return Some(aliases.clone());
         }
         let ep = &self.edge_patterns[from];
         let v1_alias = ep.v1_alias_info.alias.as_deref();
         let v2_alias = ep.v2_alias_info.alias.as_deref();
 
+        // If v1 alias is known, use the index for O(1) lookup
+        if let Some(known_v1) = v1_alias.and_then(|a| aliases.get(a)) {
+            if let Some(v2s) = v1_indexes[from].get(known_v1) {
+                for v2 in v2s {
+                    let v2_match = v2_alias
+                        .map(|a| aliases.get(a).is_none_or(|known| known == v2))
+                        .unwrap_or(true);
+                    if v2_match {
+                        let mut extended = aliases.clone();
+                        if let Some(a) = v2_alias {
+                            extended.entry(a.to_string()).or_insert_with(|| v2.clone());
+                        }
+                        if let Some(result) =
+                            self.find_match(edge_rows, v1_indexes, &extended, from + 1)
+                        {
+                            return Some(result);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Fallback: scan all rows (when v1 alias is unknown)
         for (v1, v2) in &edge_rows[from] {
             let v1_match = v1_alias
                 .map(|a| aliases.get(a).is_none_or(|known| known == v1))
@@ -249,12 +315,14 @@ impl PatternCompiler {
                 if let Some(a) = v2_alias {
                     extended.entry(a.to_string()).or_insert_with(|| v2.clone());
                 }
-                if self.check_remaining_edges(edge_rows, &extended, from + 1) {
-                    return true;
+                if let Some(result) =
+                    self.find_match(edge_rows, v1_indexes, &extended, from + 1)
+                {
+                    return Some(result);
                 }
             }
         }
-        false
+        None
     }
 
     fn compile_action_query(&self) -> String {
@@ -268,6 +336,22 @@ impl PatternCompiler {
             }
         }
         self.compile_action(&alias_map)
+    }
+
+    /// Returns the action table names (used for polling).
+    pub fn action_tables(&self) -> Vec<String> {
+        self.actions.iter().map(|a| a.edge.clone()).collect()
+    }
+
+    /// Build the SELECT query for output fields from a given table.
+    pub fn result_query(&self, table: &str) -> String {
+        let exprs = self.output_select_expr();
+        let select = if exprs.is_empty() {
+            "*".to_string()
+        } else {
+            exprs.join(", ")
+        };
+        format!("SELECT {select} FROM {table}")
     }
 
     pub fn output_select_expr(&self) -> Vec<String> {
@@ -366,8 +450,8 @@ impl PatternCompiler {
         let_lines: &mut Vec<String>,
     ) {
         let (v1_field, v2_field) = match edge.direction {
-            Direction::Right => ("in", "out"),
-            Direction::Left => ("out", "in"),
+            Direction::Right => ("`in`", "out"),
+            Direction::Left => ("out", "`in`"),
         };
         if let Some(ref a) = edge.v1_alias_info.alias {
             let var = format!("$alias_{a}");
@@ -431,7 +515,7 @@ impl PatternCompiler {
         }
         if let Some(a) = in_alias {
             if let Some(val) = alias_map.get(a) {
-                where_parts.push(format!("in = {val}"));
+                where_parts.push(format!("`in` = {val}"));
             }
         }
         if let Some(ref cond) = edge.conditions {
@@ -446,12 +530,12 @@ impl PatternCompiler {
         if in_known && out_known {
             let next = self.compile_checks(alias_map, &rest);
             format!(
-                "IF array::len((SELECT * FROM {edge}{where_clause})) > 0 {{\n        {next}\n    }}",
+                "IF array::len((SELECT * FROM {edge}{where_clause} LIMIT 1)) > 0 {{\n        {next}\n    }}",
                 edge = edge.edge,
             )
         } else {
             let (unknown_alias, unknown_field) = if !in_known && in_alias.is_some() {
-                (in_alias.unwrap(), "in")
+                (in_alias.unwrap(), "`in`")
             } else {
                 (out_alias.unwrap(), "out")
             };
@@ -508,20 +592,15 @@ mod tests {
 
         let statements = compiler.compile();
 
-        // Should have: 1 CHANGEFEED + 2 DEFINE EVENTs
-        assert_eq!(statements.len(), 3);
+        assert!(statements.iter().any(|s| s.contains("DEFINE TABLE acted_and_directed CHANGEFEED")));
+        assert!(statements.iter().any(|s| s.contains("DEFINE INDEX") && s.contains("acted_in")));
+        assert!(statements.iter().any(|s| s.contains("DEFINE INDEX") && s.contains("directed")));
 
-        // First statement: CHANGEFEED on result table
-        assert!(statements[0].contains("DEFINE TABLE acted_and_directed CHANGEFEED"));
-
-        // Events on acted_in and directed
-        assert!(statements[1].contains("ON TABLE acted_in"));
-        assert!(statements[2].contains("ON TABLE directed"));
-
-        // Both events should check the other edge and RELATE
-        for stmt in &statements[1..] {
-            assert!(stmt.contains("RELATE"));
-            assert!(stmt.contains("acted_and_directed"));
+        let events: Vec<_> = statements.iter().filter(|s| s.contains("DEFINE EVENT")).collect();
+        assert_eq!(events.len(), 2);
+        for evt in &events {
+            assert!(evt.contains("RELATE"));
+            assert!(evt.contains("`in`"), "WHERE clauses must escape `in`");
         }
 
         println!("Generated statements:");

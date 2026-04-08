@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
-use tracing::error;
+use tracing::{debug, error};
 
 mod cli;
 mod database;
@@ -302,22 +302,138 @@ async fn run_pipeline(
         }
     }
 
+    // Collect action tables for changefeed polling
+    let action_tables: Vec<String> = compilers
+        .iter()
+        .flat_map(|c| c.action_tables())
+        .collect();
+
+    // Build output queries keyed by table (for printing changefeed results)
+    let result_queries: Vec<String> = compilers
+        .iter()
+        .flat_map(|c| c.action_tables().into_iter().map(|t| c.result_query(&t)))
+        .collect();
+
+    // Spawn a changefeed poller that prints new matches in real-time
+    let show_time = std::env::var("RUST_LOG").is_ok();
+    let poll_db = db.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let match_count = Arc::new(AtomicUsize::new(0));
+    let match_count_clone = match_count.clone();
+
+    let poller = if !action_tables.is_empty() {
+        let tables = action_tables.clone();
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
+            // Track last versionstamp per table (start at 0)
+            let mut versionstamps: Vec<u64> = vec![0; tables.len()];
+
+            loop {
+                ticker.tick().await;
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                for (i, table) in tables.iter().enumerate() {
+                    let query = format!(
+                        "SHOW CHANGES FOR TABLE {table} SINCE {} LIMIT 1000",
+                        versionstamps[i]
+                    );
+                    let mut result = match poll_db.query(&query).await {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+                    let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
+                    for row in &rows {
+                        if let Some(vs) = row["versionstamp"].as_u64() {
+                            versionstamps[i] = vs + 1;
+                        }
+                        if let Some(changes) = row["changes"].as_array() {
+                            for change in changes {
+                                if let Some(record) = change.get("update") {
+                                    if let Some(obj) = record.as_object() {
+                                        // Skip table definition entries
+                                        if !obj.contains_key("id") {
+                                            continue;
+                                        }
+                                        // Strip internal fields, keep only content
+                                        let filtered: serde_json::Map<String, serde_json::Value> =
+                                            obj.iter()
+                                                .filter(|(k, _)| k.as_str() != "id" && k.as_str() != "in" && k.as_str() != "out")
+                                                .map(|(k, v)| (k.clone(), v.clone()))
+                                                .collect();
+                                        let output = serde_json::Value::Object(filtered);
+                                        if show_time {
+                                            let now = chrono::Utc::now().format("%H:%M:%S%.3f");
+                                            println!("[{now}] {output}");
+                                        } else {
+                                            println!("{output}");
+                                        }
+                                        match_count_clone.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     for handle in handles {
         handle.await.expect("Task failed");
     }
 
+    // Catch up any matches missed by events (poller stays active to stream these too)
     for compiler in &compilers {
         compiler.catch_up(db).await.expect("Catch-up query failed");
     }
 
+    // Give the poller time to detect catch_up results via changefeed
+    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+
+    // Now stop the poller
+    stop.store(true, Ordering::Relaxed);
+    if let Some(poller) = poller {
+        poller.await.expect("Poller failed");
+    }
+
+    // Final: print any matches the poller missed (e.g., from catch_up)
     let mut results = Vec::new();
-    for compiler in &compilers {
-        let rows = compiler
-            .query_results(db)
-            .await
-            .expect("Unable to query results");
+    for (i, query) in result_queries.iter().enumerate() {
+        let _ = i;
+        let mut result = db.query(query.as_str()).await.expect("Unable to query results");
+        let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
         results.extend(rows);
     }
+    // Also gather no-action pattern results
+    for compiler in &compilers {
+        if compiler.action_tables().is_empty() {
+            let rows = compiler
+                .query_results(db)
+                .await
+                .expect("Unable to query results");
+            results.extend(rows);
+        }
+    }
+
+    let show_time = std::env::var("RUST_LOG").is_ok();
+    let already = match_count.load(Ordering::Relaxed);
+    if results.len() > already {
+        for row in results.iter().skip(already) {
+            if show_time {
+                let now = chrono::Utc::now().format("%H:%M:%S%.3f");
+                println!("[{now}] {row}");
+            } else {
+                println!("{row}");
+            }
+        }
+    } else if results.is_empty() && already == 0 {
+        println!("No matches found.");
+    }
+
     results
 }
 
@@ -374,15 +490,7 @@ async fn main() {
     println!("Searching for patterns...");
     println!();
 
-    let results = run_pipeline(&config, &variables, &db).await;
-
-    if results.is_empty() {
-        println!("No matches found.");
-    } else {
-        for row in &results {
-            println!("{row}");
-        }
-    }
+    run_pipeline(&config, &variables, &db).await;
 }
 
 #[cfg(test)]
