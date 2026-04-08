@@ -7,16 +7,12 @@ use chrono::TimeZone;
 use dirs;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
-use pattern::Event;
-use pattern::matching::Patch;
-use pattern::matching::pattern_matcher::PatternMatcher;
+use pattern::compiler::PatternCompiler;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::Resource;
@@ -32,7 +28,6 @@ mod graph;
 mod ingest;
 mod pattern;
 mod prelude;
-mod sources;
 mod utils;
 
 async fn scrape_source_data(
@@ -55,12 +50,20 @@ async fn scrape_source_data(
     let reader = tokio::io::BufReader::new(file);
     let mut rdr = csv_async::AsyncReader::from_reader(reader);
     let headers = rdr.headers().await.expect("Unable to read headers").clone();
+
+    // Deterministic per-row metadata:
+    // - source: the resolved file path for this reader task (unique per grouped ingestion)
+    // - csv.byte_offset: stable offset for a given file content and CSV parser behavior
+    // - csv.row_index: monotonically increasing within this reader task
     bar.set_position(headers.position().unwrap().byte());
     let mut records = rdr.into_records();
+    let mut row_index: u64 = 0;
 
     while let Some(record) = records.next().await {
         let record = record.expect("Unable to read record");
-        let json: serde_json::Value = headers
+        let byte_offset: u64 = record.position().map(|p| p.byte()).unwrap_or(0) as u64;
+
+        let mut json_map: serde_json::Map<String, serde_json::Value> = headers
             .iter()
             .zip(record.iter())
             .map(|(k, v)| {
@@ -68,9 +71,23 @@ async fn scrape_source_data(
                     .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
                 (k.to_string(), value)
             })
-            .collect::<serde_json::Map<String, serde_json::Value>>()
-            .into();
+            .collect();
+
+        json_map.insert(
+            "_meerkat_meta".to_string(),
+            serde_json::json!({
+                "source": path,
+                "csv": {
+                    "row_index": row_index,
+                    "byte_offset": byte_offset,
+                }
+            }),
+        );
+
+        let json: serde_json::Value = json_map.into();
+
         bar.set_position(record.position().unwrap().byte());
+        row_index = row_index.saturating_add(1);
 
         if tx.broadcast(json.clone()).await.is_err() {
             error!("Failed to send message, will retry");
@@ -86,12 +103,84 @@ async fn scrape_source_data(
 }
 
 fn handle_timestamp(content: &mut serde_json::Value) {
+    fn deterministic_synthetic_timestamp_from_meta(
+        content: &serde_json::Value,
+    ) -> chrono::DateTime<chrono::Utc> {
+        // Build a deterministic timestamp based on ingestion metadata injected by `scrape_source_data`.
+        //
+        // Goal: identical replays of the same CSV produce identical timestamps (and therefore idempotent
+        // pre/post timestamp-based matching).
+        //
+        // Strategy:
+        // - Base epoch: 2020-01-01T00:00:00Z
+        // - Add a small per-source offset (hash of source path)
+        // - Add per-row offset based on csv.byte_offset (or row_index if byte_offset missing)
+        //
+        // NOTE: This does not attempt to preserve real-world event times; it provides a stable ordering key.
+        let base = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let meta = content.get("_meerkat_meta");
+
+        let source = meta
+            .and_then(|m| m.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown_source");
+
+        // Simple deterministic hash (FNV-1a 64-bit) implemented inline to avoid new deps.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in source.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+
+        let source_offset_secs: i64 = (hash % 86_400) as i64; // <= 1 day
+
+        let byte_offset = meta
+            .and_then(|m| m.get("csv"))
+            .and_then(|c| c.get("byte_offset"))
+            .and_then(|v| v.as_u64());
+
+        let row_index = meta
+            .and_then(|m| m.get("csv"))
+            .and_then(|c| c.get("row_index"))
+            .and_then(|v| v.as_u64());
+
+        // Use byte_offset if present (more stable across filters), else fall back to row_index.
+        let row_offset_millis: i64 = if let Some(b) = byte_offset {
+            // spread by bytes; cap at ~24h worth of millis to avoid overflow or huge jumps
+            (b % 86_400_000) as i64
+        } else if let Some(i) = row_index {
+            (i % 86_400_000) as i64
+        } else {
+            0
+        };
+
+        base + chrono::Duration::seconds(source_offset_secs)
+            + chrono::Duration::milliseconds(row_offset_millis)
+    }
+
+    // Compute fallback timestamp *before* taking a mutable borrow of `content` as a map,
+    // so we don't trip the borrow checker.
+    let synthetic = deterministic_synthetic_timestamp_from_meta(content);
+
     if let serde_json::Value::Object(ref mut map) = *content {
-        let datetime = map
-            .get("timestamp")
-            .and_then(|t| t.as_i64())
-            .map(|t| chrono::Utc.timestamp_opt(t, 0).unwrap())
-            .unwrap_or_else(chrono::Utc::now);
+        // Normalize timestamp:
+        // - If `timestamp` is RFC3339 string: keep it (normalized via parse/format).
+        // - If `timestamp` is integer: treat as epoch seconds.
+        // - Otherwise: use deterministic synthetic timestamp from `_meerkat_meta`.
+        let parsed: Option<chrono::DateTime<chrono::Utc>> = match map.get("timestamp") {
+            Some(serde_json::Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc)),
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .and_then(|t| chrono::Utc.timestamp_opt(t, 0).single()),
+            _ => None,
+        };
+
+        let datetime = parsed.unwrap_or(synthetic);
         map.insert("timestamp".to_string(), datetime.to_rfc3339().into());
     }
 }
@@ -137,16 +226,7 @@ async fn process_vertices(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     }
 }
 
-async fn process_edges(
-    graph_data: &serde_json::Value,
-    db: &Surreal<Any>,
-    pattern_tx: &async_broadcast::Sender<Event>,
-) {
-    fn is_patch_empty(result: &mut surrealdb::Response) -> bool {
-        let v: Vec<Vec<Patch>> = result.take(0).unwrap();
-        v.is_empty() || v[0].is_empty()
-    }
-
+async fn process_edges(graph_data: &serde_json::Value, db: &Surreal<Any>) {
     if let Some(edges) = graph_data.get("edges") {
         for edge in edges.as_array().unwrap() {
             debug!("Edge: {:?}", edge);
@@ -159,48 +239,14 @@ async fn process_edges(
             if let serde_json::Value::Object(ref mut map) = content {
                 map.remove("id");
             }
-            let timestamp = content.get("timestamp").unwrap().as_str().unwrap();
             debug!("Upserting Edge {} with content {}", id, content);
             let relation = format!("{from}{direction}{id}{direction}{to}");
-            let query = format!("RELATE {relation} CONTENT {content} RETURN DIFF");
+            let query = format!("RELATE {relation} CONTENT {content}");
             debug!("Query: {}", query);
 
             match db.query(&query).await {
-                Ok(mut result) => {
-                    if is_patch_empty(&mut result) {
-                        return;
-                    }
+                Ok(_) => {
                     debug!("Edge created successfully: {relation}");
-
-                    let (r#in, out) = match direction {
-                        "->" => (to.clone(), from.clone()),
-                        "<-" => (from.clone(), to.clone()),
-                        _ => {
-                            error!("Unknown direction: {}", direction);
-                            (from.clone(), to.clone())
-                        }
-                    };
-                    let json = Event::Edge {
-                        id,
-                        r#in,
-                        out,
-                        timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)
-                            .unwrap()
-                            .with_timezone(&chrono::Utc),
-                    };
-                    debug!(?json);
-                    debug!("Broadcasting edge to pattern matchers");
-                    if pattern_tx.broadcast(json.clone()).await.is_err() {
-                        debug!("ERROR WHEN BROADCASTING MESSAGE");
-                        error!("Failed to send message {json:?}, will retry");
-                        let mut backoff = 1;
-                        while let Err(e) = pattern_tx.try_broadcast(json.clone()) {
-                            error!("Failed to send message {json:?}: {e}");
-                            tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-                            backoff = (backoff * 2).min(60); // Exponential backoff with a max of 60 seconds
-                        }
-                    }
-                    debug!("Message broadcasted successfully");
                 }
                 Err(err) => {
                     error!("Failed to create edge {}{}{}: {}", from, direction, to, err)
@@ -289,209 +335,132 @@ async fn main() {
         debug!("\nLoad: \n{}", source.format.load);
     }
 
-    let mut pattern_matchers = Vec::new();
+    // Compile patterns into SurrealDB DEFINE EVENT statements and execute them.
+    // Pattern matching now happens inside the database — no Rust-side event loop needed.
+    let mut compilers = Vec::new();
+    let mut result_tables = Vec::new();
     for pattern in &config.patterns {
         let input = &pattern.r#match;
         debug!("\nPattern: \n{}", input);
-        pattern_matchers
-            .push(PatternMatcher::new(input, db.clone()).expect("Unable to compile pattern"));
+        let compiler = PatternCompiler::new(input).expect("Unable to compile pattern");
+        result_tables.extend(compiler.result_tables());
+        compiler
+            .execute(&db)
+            .await
+            .expect("Unable to execute pattern DDL");
+        compilers.push(compiler);
     }
 
+    for (path, group) in &config
+        .sources
+        .iter()
+        .chunk_by(|source| resolve_path(&source.path, &variables))
     {
-        let (pattern_tx, pattern_rx) = async_broadcast::broadcast(100);
+        debug!("Path: {}", path);
+        let sources: Vec<_> = group.collect();
+        let counter = Arc::new(AtomicUsize::new(sources.len()));
+        let notify = Arc::new(Notify::new());
+        let notify_reader = notify.clone();
 
-        for pattern_matcher in pattern_matchers {
-            let mut pattern_rx: async_broadcast::Receiver<Event> = pattern_rx.clone();
+        let (tx, rx) = async_broadcast::broadcast(100);
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .expect("Unable to read metadata");
 
-            let process_event = {
-                let db = db.clone();
-                move |event: Event, pattern_matcher: Arc<PatternMatcher>| {
-                    let db = db.clone();
-                    async move {
-                        debug!("Processing event: {event:?}");
-                        let vertices_check_result = match event.vertices_exist(&db).await {
-                            Ok(vertices_exist) if !vertices_exist => {
-                                Some(format!("Vertices do not exist for event: {:?}", event))
+        let file_name = path
+            .clone()
+            .split('/')
+            .last()
+            .unwrap_or("unknown")
+            .to_string();
+        let bar = m
+            .add(ProgressBar::new(metadata.len()))
+            .with_message(file_name);
+        bar.set_style(style.clone());
+
+        let scrape_handle = tokio::spawn(async move {
+            scrape_source_data(path, tx, notify_reader, bar).await;
+        });
+        handles.push(scrape_handle);
+
+        for source in sources {
+            let rx = rx.clone();
+            let notify_loader = notify.clone();
+            let counter = counter.clone();
+            let source_code = source.format.load.clone();
+            let filter_condition = source.format.filter.clone();
+            let db_clone = db.clone();
+
+            let load_handle = tokio::spawn(async move {
+                let mut compiled_program = match ingest::CompiledProgram::new(
+                    &source_code,
+                    filter_condition.as_deref(),
+                ) {
+                    Ok(program) => program,
+                    Err(_) => {
+                        error!("failed to compile source code, exiting...");
+                        std::process::exit(1);
+                    }
+                };
+                debug!("\nCompiled program: \n{:?}", compiled_program);
+
+                // Decrement the counter when a subscriber finishes
+                if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    // If the counter reaches 0, notify the ingestion task
+                    debug!("Notify one as we reached the number of threads");
+                    notify_loader.notify_one();
+                }
+
+                debug!("Starting reading messages");
+                debug!("rx is {:?}", rx);
+                let mut rx = rx;
+                while let Ok(message) = rx.recv().await {
+                    debug!("Received line: {}", message);
+                    let wrapped_message = serde_json::json!({ "msg": message });
+                    debug!("Message passed to resolve: {}", wrapped_message);
+                    match compiled_program.resolve(wrapped_message) {
+                        Ok(resolved_message) => {
+                            debug!("Message resolved successfully: {:?}", resolved_message);
+                            if let Some(graph_data) = resolved_message.get("_meerkat_") {
+                                process_vertices(graph_data, &db_clone).await;
+                                process_edges(graph_data, &db_clone).await;
                             }
-                            Err(err) => Some(format!("Error checking vertices existence: {err}")),
-                            _ => {
-                                debug!("Vertices exist, no need to retry 🙌 {:?}", event);
-                                None // Vertices exist, continue processing
-                            }
-                        };
-
-                        if let Some(error_message) = vertices_check_result {
-                            debug!("Returning early due to error: {}", error_message);
-                            return Err(error_message);
                         }
-
-                        if let Some(records) = pattern_matcher.match_event(&event).await {
-                            error!("We got a matching record");
-                            debug!(?records);
-                        } else {
-                            debug!(
-                                "No matching record found for this edge type - this is normal for edge types not in patterns"
-                            );
-                        }
-                        Ok(())
+                        Err(err) => error!("{err}"),
                     }
                 }
-            };
-
-            let pattern_matcher = Arc::new(pattern_matcher);
-
-            let handle = tokio::spawn({
-                let pattern_matcher = pattern_matcher.clone();
-                let process_event = process_event.clone();
-                async move {
-                    let mut retry_queue: VecDeque<Event> = VecDeque::new();
-                    let mut retry_ticker = tokio::time::interval(Duration::from_millis(100));
-                    let mut channel_closed = false;
-
-                    loop {
-                        if channel_closed && retry_queue.is_empty() {
-                            break;
-                        }
-
-                        tokio::select! {
-                            biased;
-
-                            // Receive new events if channel is not closed
-                            result = pattern_rx.recv(), if !channel_closed => {
-                                match result {
-                                    Ok(event) => {
-                                        if let Err(err) =
-                                            process_event(event.clone(), pattern_matcher.clone()).await
-                                        {
-                                            // Push failed event to the back (treated last)
-                                            retry_queue.push_back(event);
-                                            error!(
-                                                "Error processing event: {}, pushed to retry queue",
-                                                err
-                                            );
-                                        }
-                                    }
-                                    Err(async_broadcast::RecvError::Closed) => {
-                                        channel_closed = true;
-                                    }
-                                    Err(async_broadcast::RecvError::Overflowed(_)) => {
-                                        // Overflowed, can continue or log
-                                    }
-                                }
-                            }
-                            _ = retry_ticker.tick() => {
-                                if let Some(event) = retry_queue.pop_front() {
-                                    if let Err(err) = process_event(
-                                        event.clone(),
-                                        pattern_matcher.clone(),
-                                    )
-                                    .await
-                                    {
-                                        // If still fails, push it to the back (treated last)
-                                        error!(
-                                            "Error processing retry event: {}, moving it to the back of the queue",
-                                            err
-                                        );
-                                        retry_queue.push_back(event);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    println!("Pattern matcher finished");
-                }
+                debug!("Ending load_data process");
+                println!("Load data finished with source_code: {}", source_code);
             });
-            handles.push(handle);
-        }
-
-        for (path, group) in &config
-            .sources
-            .iter()
-            .chunk_by(|source| resolve_path(&source.path, &variables))
-        {
-            debug!("Path: {}", path);
-            let sources: Vec<_> = group.collect();
-            let counter = Arc::new(AtomicUsize::new(sources.len()));
-            let notify = Arc::new(Notify::new());
-            let notify_reader = notify.clone();
-
-            let (tx, rx) = async_broadcast::broadcast(100);
-            let metadata = tokio::fs::metadata(&path)
-                .await
-                .expect("Unable to read metadata");
-
-            let file_name = path
-                .clone()
-                .split('/')
-                .last()
-                .unwrap_or("unknown")
-                .to_string();
-            let bar = m
-                .add(ProgressBar::new(metadata.len()))
-                .with_message(file_name);
-            bar.set_style(style.clone());
-
-            let scrape_handle = tokio::spawn(async move {
-                scrape_source_data(path, tx, notify_reader, bar).await;
-            });
-            handles.push(scrape_handle);
-
-            for source in sources {
-                let rx = rx.clone();
-                let notify_loader = notify.clone();
-                let counter = counter.clone();
-                let source_code = source.format.load.clone();
-                let filter_condition = source.format.filter.clone();
-                let db_clone = db.clone();
-                let pattern_tx = pattern_tx.clone();
-
-                let load_handle = tokio::spawn(async move {
-                    let mut compiled_program = match ingest::CompiledProgram::new(
-                        &source_code,
-                        filter_condition.as_deref(),
-                    ) {
-                        Ok(program) => program,
-                        Err(_) => {
-                            error!("failed to compile source code, exiting...");
-                            std::process::exit(1);
-                        }
-                    };
-                    debug!("\nCompiled program: \n{:?}", compiled_program);
-
-                    // Decrement the counter when a subscriber finishes
-                    if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
-                        // If the counter reaches 0, notify the ingestion task
-                        debug!("Notify one as we reached the number of threads");
-                        notify_loader.notify_one();
-                    }
-
-                    debug!("Starting reading messages");
-                    debug!("rx is {:?}", rx);
-                    let mut rx = rx;
-                    while let Ok(message) = rx.recv().await {
-                        debug!("Received line: {}", message);
-                        let wrapped_message = serde_json::json!({ "msg": message });
-                        debug!("Message passed to resolve: {}", wrapped_message);
-                        match compiled_program.resolve(wrapped_message) {
-                            Ok(resolved_message) => {
-                                debug!("Message resolved successfully: {:?}", resolved_message);
-                                if let Some(graph_data) = resolved_message.get("_meerkat_") {
-                                    process_vertices(graph_data, &db_clone).await;
-                                    process_edges(graph_data, &db_clone, &pattern_tx).await;
-                                }
-                            }
-                            Err(err) => error!("{err}"),
-                        }
-                    }
-                    debug!("Ending load_data process");
-                    println!("Load data finished with source_code: {}", source_code);
-                });
-                handles.push(load_handle);
-            }
+            handles.push(load_handle);
         }
     }
 
     for handle in handles {
         handle.await.expect("Task failed");
     }
+
+    // Catch-up: find any matches missed due to concurrent edge creation
+    for compiler in &compilers {
+        compiler
+            .catch_up(&db)
+            .await
+            .expect("Catch-up query failed");
+    }
+
+    // Report pattern match results
+    for table in &result_tables {
+        let mut result = db
+            .query(format!(
+                "SELECT count() as total FROM {table} GROUP ALL"
+            ))
+            .await
+            .expect("Unable to query results");
+        let row: Option<serde_json::Value> = result.take(0).unwrap_or(None);
+        let count = row
+            .and_then(|v| v["total"].as_u64())
+            .unwrap_or(0);
+        println!("Pattern results in '{table}': {count} matches");
+    }
+
 }

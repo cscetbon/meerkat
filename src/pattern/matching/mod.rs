@@ -1,6 +1,6 @@
 mod error;
 mod pattern_parser;
-mod types;
+pub(crate) mod types;
 
 pub mod pattern_matcher;
-pub use types::{Direction, Patch, Pattern};
+pub use types::Direction;

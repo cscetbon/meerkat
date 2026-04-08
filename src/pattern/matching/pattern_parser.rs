@@ -1,6 +1,6 @@
 use super::types::{AliasInfo, Direction, EdgePattern, Pattern};
-use crate::pattern::matching::error::PatternMatcherError;
-use crate::pattern::matching::pattern_matcher::PatternMatcher;
+use super::error::PatternMatcherError;
+use super::pattern_matcher::PatternMatcher;
 use crate::pattern::{action::ActionPattern, output::OutputMapping};
 use pcre2::bytes::Regex;
 use std::error::Error;
