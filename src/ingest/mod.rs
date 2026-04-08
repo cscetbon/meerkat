@@ -138,7 +138,6 @@ impl CompiledProgram {
             &self.source_code,
             Diagnostic::from(Box::new(err) as Box<dyn DiagnosticMessage>),
         )
-        .colored()
         .to_string()
     }
 }
