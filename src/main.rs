@@ -271,58 +271,12 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     resolved_path
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
-
-    let cli = Cli::parse();
-    if cli.config.is_empty() {
-        error!(
-            "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
-        );
-        std::process::exit(1);
-    }
-    let config_content = std::fs::read_to_string(&cli.config).expect("could not read file");
-    let config_content_no_comments: String = config_content
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_end();
-            if trimmed.trim_start().starts_with('#') {
-                None
-            } else if let Some(pos) = trimmed.find('#') {
-                Some(&trimmed[..pos])
-            } else {
-                Some(trimmed)
-            }
-        })
-        .collect::<Vec<&str>>()
-        .join("\n");
-
-    let config: Config =
-        serde_yaml::from_str(&config_content_no_comments).expect("Unable to parse config file");
-
-    let variables = cli.variable.iter().fold(HashMap::new(), |mut acc, var| {
-        if let Some((key, value)) = var.split_once('=') {
-            acc.insert(format!("${}", key), value.to_string());
-        }
-        acc
-    });
-
-    let db = database::Database::new(
-        &cli.db_url,
-        cli.db_ns,
-        cli.db_name,
-        cli.db_user,
-        cli.db_password,
-    )
-    .await
-    .expect("Unable to connect to database")
-    .client;
-
-    debug!("\nVariables: \n{:?}", variables);
-    debug!("\nConfig: \n{:?}", config);
-
-    let mut handles = Vec::new();
+/// Run the full pipeline: compile patterns, ingest CSV data, catch up, return results.
+async fn run_pipeline(
+    config: &Config,
+    variables: &HashMap<String, String>,
+    db: &Surreal<Any>,
+) -> Vec<(String, Vec<serde_json::Value>)> {
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
         "[{percent}%] {bar:100} {decimal_bytes:>10}/{decimal_total_bytes:10} {msg}",
@@ -330,33 +284,23 @@ async fn main() {
     .unwrap()
     .progress_chars("##-");
 
-    for source in config.sources.iter() {
-        debug!("\nFilter: \n{:?}", source.format.filter);
-        debug!("\nLoad: \n{}", source.format.load);
-    }
-
-    // Compile patterns into SurrealDB DEFINE EVENT statements and execute them.
-    // Pattern matching now happens inside the database — no Rust-side event loop needed.
     let mut compilers = Vec::new();
-    let mut result_tables = Vec::new();
     for pattern in &config.patterns {
-        let input = &pattern.r#match;
-        debug!("\nPattern: \n{}", input);
-        let compiler = PatternCompiler::new(input).expect("Unable to compile pattern");
-        result_tables.extend(compiler.result_tables());
+        let compiler = PatternCompiler::new(&pattern.r#match).expect("Unable to compile pattern");
         compiler
-            .execute(&db)
+            .execute(db)
             .await
             .expect("Unable to execute pattern DDL");
         compilers.push(compiler);
     }
 
+    let mut handles = Vec::new();
+
     for (path, group) in &config
         .sources
         .iter()
-        .chunk_by(|source| resolve_path(&source.path, &variables))
+        .chunk_by(|source| resolve_path(&source.path, variables))
     {
-        debug!("Path: {}", path);
         let sources: Vec<_> = group.collect();
         let counter = Arc::new(AtomicUsize::new(sources.len()));
         let notify = Arc::new(Notify::new());
@@ -366,13 +310,7 @@ async fn main() {
         let metadata = tokio::fs::metadata(&path)
             .await
             .expect("Unable to read metadata");
-
-        let file_name = path
-            .clone()
-            .split('/')
-            .last()
-            .unwrap_or("unknown")
-            .to_string();
+        let file_name = path.split('/').last().unwrap_or("unknown").to_string();
         let bar = m
             .add(ProgressBar::new(metadata.len()))
             .with_message(file_name);
@@ -391,7 +329,7 @@ async fn main() {
             let filter_condition = source.format.filter.clone();
             let db_clone = db.clone();
 
-            let load_handle = tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let mut compiled_program = match ingest::CompiledProgram::new(
                     &source_code,
                     filter_condition.as_deref(),
@@ -402,25 +340,16 @@ async fn main() {
                         std::process::exit(1);
                     }
                 };
-                debug!("\nCompiled program: \n{:?}", compiled_program);
 
-                // Decrement the counter when a subscriber finishes
                 if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    // If the counter reaches 0, notify the ingestion task
-                    debug!("Notify one as we reached the number of threads");
                     notify_loader.notify_one();
                 }
 
-                debug!("Starting reading messages");
-                debug!("rx is {:?}", rx);
                 let mut rx = rx;
                 while let Ok(message) = rx.recv().await {
-                    debug!("Received line: {}", message);
                     let wrapped_message = serde_json::json!({ "msg": message });
-                    debug!("Message passed to resolve: {}", wrapped_message);
                     match compiled_program.resolve(wrapped_message) {
                         Ok(resolved_message) => {
-                            debug!("Message resolved successfully: {:?}", resolved_message);
                             if let Some(graph_data) = resolved_message.get("_meerkat_") {
                                 process_vertices(graph_data, &db_clone).await;
                                 process_edges(graph_data, &db_clone).await;
@@ -429,10 +358,7 @@ async fn main() {
                         Err(err) => error!("{err}"),
                     }
                 }
-                debug!("Ending load_data process");
-                println!("Load data finished with source_code: {}", source_code);
-            });
-            handles.push(load_handle);
+            }));
         }
     }
 
@@ -440,15 +366,11 @@ async fn main() {
         handle.await.expect("Task failed");
     }
 
-    // Catch-up: find any matches missed due to concurrent edge creation
     for compiler in &compilers {
-        compiler
-            .catch_up(&db)
-            .await
-            .expect("Catch-up query failed");
+        compiler.catch_up(db).await.expect("Catch-up query failed");
     }
 
-    // Report pattern match results with output fields
+    let mut results = Vec::new();
     for compiler in &compilers {
         for table in compiler.result_tables() {
             let exprs = compiler.output_select_expr();
@@ -460,11 +382,172 @@ async fn main() {
             let query = format!("SELECT {select} FROM {table}");
             let mut result = db.query(&query).await.expect("Unable to query results");
             let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-            println!("Pattern matches in '{table}': {}", rows.len());
-            for row in &rows {
-                println!("  {row}");
-            }
+            results.push((table, rows));
         }
     }
+    results
+}
 
+fn parse_config(path: &str) -> Config {
+    let content = std::fs::read_to_string(path).expect("could not read file");
+    let no_comments: String = content
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_end();
+            if trimmed.trim_start().starts_with('#') {
+                None
+            } else if let Some(pos) = trimmed.find('#') {
+                Some(&trimmed[..pos])
+            } else {
+                Some(trimmed)
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("\n");
+    serde_yaml::from_str(&no_comments).expect("Unable to parse config file")
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let cli = Cli::parse();
+    if cli.config.is_empty() {
+        error!(
+            "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
+        );
+        std::process::exit(1);
+    }
+
+    let config = parse_config(&cli.config);
+    let variables = cli.variable.iter().fold(HashMap::new(), |mut acc, var| {
+        if let Some((key, value)) = var.split_once('=') {
+            acc.insert(format!("${}", key), value.to_string());
+        }
+        acc
+    });
+
+    let db = database::Database::new(
+        &cli.db_url,
+        cli.db_ns,
+        cli.db_name,
+        cli.db_user,
+        cli.db_password,
+    )
+    .await
+    .expect("Unable to connect to database")
+    .client;
+
+    let results = run_pipeline(&config, &variables, &db).await;
+
+    for (table, rows) in &results {
+        println!("Pattern matches in '{table}': {}", rows.len());
+        for row in rows {
+            println!("  {row}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_db() -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+        db
+    }
+
+    fn write_temp_csv(name: &str, content: &str) -> String {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_csv_to_pattern_match() {
+        let csv_path = write_temp_csv(
+            "meerkat_e2e_test.csv",
+            "\
+Entity,Work,tmdbId,movieId,name,role
+Person,,123,,Keanu Reeves,
+Person,,456,,Morgan Freeman,
+Movie,,,789,The Matrix,
+Movie,,,790,Gran Torino,
+Join,Acting,123,789,,Neo
+Join,Directing,123,789,,
+Join,Acting,456,789,,Morpheus
+Join,Acting,123,790,,Walt
+Join,Directing,123,790,,",
+        );
+
+        let config: Config = serde_yaml::from_str(r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Person"
+      load: |
+        .id = record_id!("person", [msg.tmdbId])
+        .name = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Movie"
+      load: |
+        .id = record_id!("movie", [msg.movieId])
+        .title = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Join" && msg.Work == "Acting"
+      load: |
+        .person.id = record_id!("person", [msg.tmdbId])
+        .movie.id = record_id!("movie", [msg.movieId])
+        + @person->acted_in->@movie
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Join" && msg.Work == "Directing"
+      load: |
+        .id = record_id!("person", [msg.tmdbId])
+        .movie.id = record_id!("movie", [msg.movieId])
+        + @->directed->@movie
+
+patterns:
+  - match: |-
+      /
+        m:movie<-acted_in<-p:person->directed->m:movie
+        + p->acted_and_directed->m
+      / -> m.title as movie, p.name as person
+"#).unwrap();
+
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        let results = run_pipeline(&config, &variables, &db).await;
+
+        // Clean up
+        let _ = std::fs::remove_file(&csv_path);
+
+        assert_eq!(results.len(), 1);
+        let (table, rows) = &results[0];
+        assert_eq!(table, "acted_and_directed");
+
+        // Keanu (123) acted + directed both movies. Morgan (456) only acted.
+        assert_eq!(rows.len(), 2, "Keanu acted+directed 2 movies, Morgan did not direct any");
+
+        let movies: Vec<&str> = rows.iter().map(|r| r["movie"].as_str().unwrap()).collect();
+        assert!(movies.contains(&"The Matrix"));
+        assert!(movies.contains(&"Gran Torino"));
+
+        for row in rows {
+            assert_eq!(row["person"], "Keanu Reeves");
+        }
+    }
 }
