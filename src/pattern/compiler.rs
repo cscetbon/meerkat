@@ -3,7 +3,7 @@ use super::matching::pattern_matcher::PatternMatcher;
 use super::matching::types::{Direction, EdgePattern, Pattern};
 use super::output::OutputMapping;
 use super::parser;
-use crate::utils::get_relations;
+use crate::utils::{get_relations, parse_record_id};
 use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
@@ -34,13 +34,19 @@ impl PatternCompiler {
     }
 
     pub fn compile(&self) -> Vec<String> {
-        let mut stmts: Vec<String> = self.actions.iter()
-            .map(|a| format!("DEFINE TABLE {} CHANGEFEED 15m", a.edge))
-            .collect();
-        if !self.actions.is_empty() {
-            stmts.extend(self.edge_patterns.iter().enumerate().map(|(i, ep)| self.compile_event(i, ep)));
-        }
-        stmts
+        if self.actions.is_empty() { return vec![]; }
+        // CHANGEFEED on input edge tables (to detect new edges for matching)
+        self.input_edge_tables().iter()
+            .map(|table| format!("DEFINE TABLE {table} CHANGEFEED 15m"))
+            .collect()
+    }
+
+    /// Returns the unique input edge table names from the pattern.
+    pub fn input_edge_tables(&self) -> Vec<String> {
+        let mut tables: Vec<String> = self.edge_patterns.iter().map(|ep| ep.edge.clone()).collect();
+        tables.sort();
+        tables.dedup();
+        tables
     }
 
     pub async fn execute(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
@@ -71,7 +77,7 @@ impl PatternCompiler {
             let mut all = Vec::new();
             for action in &self.actions {
                 let rows: Vec<serde_json::Value> = db.query(format!("SELECT {select} FROM {}", action.edge))
-                    .await?.take(0)?;
+                    .await?.take(0).unwrap_or_default();
                 all.extend(rows);
             }
             return Ok(all);
@@ -201,6 +207,148 @@ impl PatternCompiler {
         None
     }
 
+    /// Per-edge matching: check if a single new edge completes any pattern.
+    /// Uses targeted DB queries instead of full table scans.
+    /// `in_id`/`out_id` are SurrealQL record ID strings (e.g. "person:1") from CHANGEFEED.
+    /// Returns output values for each match found, ready for display.
+    pub async fn check_edge(
+        &self,
+        db: &Surreal<Any>,
+        edge_table: &str,
+        in_id: &str,
+        out_id: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+        if self.actions.is_empty() { return Ok(vec![]); }
+        let action_query = self.compile_action_query();
+        let mut results = Vec::new();
+
+        for (trigger_idx, ep) in self.edge_patterns.iter().enumerate() {
+            if ep.edge != edge_table { continue; }
+
+            // Map SurrealDB in/out to pattern v1/v2 based on direction
+            let (v1, v2) = match ep.direction {
+                Direction::Right => (in_id, out_id),
+                Direction::Left => (out_id, in_id),
+            };
+
+            let mut aliases = HashMap::new();
+            if let Some(a) = &ep.v1_alias_info.alias { aliases.insert(a.clone(), v1.to_string()); }
+            if let Some(a) = &ep.v2_alias_info.alias { aliases.insert(a.clone(), v2.to_string()); }
+
+            let remaining: Vec<usize> = (0..self.edge_patterns.len())
+                .filter(|&i| i != trigger_idx)
+                .collect();
+
+            let matches = self.check_remaining_db(db, aliases, &remaining).await?;
+            for full_aliases in matches {
+                let alias_ids: HashMap<String, RecordId> = full_aliases.iter()
+                    .map(|(a, s)| (a.clone(), parse_record_id(s)))
+                    .collect();
+
+                // Execute the action (RELATE)
+                let mut query = db.query(&action_query);
+                for (alias, id) in &alias_ids {
+                    query = query.bind((format!("alias_{alias}"), id.clone()));
+                }
+                query.await?;
+
+                // Fetch the output fields for display
+                results.push(self.fetch_match_output(db, &alias_ids).await?);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Recursively check remaining patterns using targeted DB queries.
+    /// Aliases map alias names to SurrealQL record ID strings.
+    fn check_remaining_db<'a>(
+        &'a self,
+        db: &'a Surreal<Any>,
+        aliases: HashMap<String, String>,
+        remaining: &'a [usize],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error>>> + Send + 'a>> {
+        Box::pin(async move {
+            if remaining.is_empty() { return Ok(vec![aliases]); }
+
+            let (pos, &edge_idx) = remaining.iter().enumerate()
+                .find(|&(_, &idx)| {
+                    let ep = &self.edge_patterns[idx];
+                    let v1_known = ep.v1_alias_info.alias.as_deref().is_some_and(|a| aliases.contains_key(a));
+                    let v2_known = ep.v2_alias_info.alias.as_deref().is_some_and(|a| aliases.contains_key(a));
+                    v1_known || v2_known
+                })
+                .expect("Disconnected pattern");
+
+            let mut rest = remaining.to_vec();
+            rest.remove(pos);
+
+            let ep = &self.edge_patterns[edge_idx];
+            let v1_alias = ep.v1_alias_info.alias.as_deref();
+            let v2_alias = ep.v2_alias_info.alias.as_deref();
+            let v1_val = v1_alias.and_then(|a| aliases.get(a));
+            let v2_val = v2_alias.and_then(|a| aliases.get(a));
+
+            // Map v1/v2 to SurrealDB in/out: Right → v1=in,v2=out; Left → v2=in,v1=out
+            // In SurrealDB: RELATE A->edge->B stores in=A, out=B
+            let (in_val, out_val) = match ep.direction {
+                Direction::Right => (v1_val, v2_val),
+                Direction::Left => (v2_val, v1_val),
+            };
+            let (in_table, out_table) = match ep.direction {
+                Direction::Right => (&ep.v1_table, &ep.v2_table),
+                Direction::Left => (&ep.v2_table, &ep.v1_table),
+            };
+
+            match (in_val, out_val) {
+                (Some(in_id), Some(out_id)) => {
+                    // Both known: graph traversal existence check
+                    // in_id->edge->out_table returns the out nodes; check if out_id is in that set
+                    let query = format!("RETURN {} IN {}->{}->{}", out_id, in_id, ep.edge, out_table);
+                    let result: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    if !result.into_iter().next().and_then(|v| v.as_bool()).unwrap_or(false) { return Ok(vec![]); }
+                    self.check_remaining_db(db, aliases, &rest).await
+                }
+                (Some(in_id), None) => {
+                    // in known, out unknown: traverse forward to find out nodes
+                    let query = format!("RETURN {}->{}->{}", in_id, ep.edge, out_table);
+                    let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    let unknown_alias = match ep.direction {
+                        Direction::Right => v2_alias,
+                        Direction::Left => v1_alias,
+                    };
+                    let mut all = Vec::new();
+                    for val in &nodes {
+                        let Some(id_str) = val.as_str() else { continue };
+                        if unknown_alias.is_some_and(|a| aliases.get(a).is_some_and(|k| k != id_str)) { continue; }
+                        let mut ext = aliases.clone();
+                        if let Some(a) = unknown_alias { ext.entry(a.to_string()).or_insert_with(|| id_str.to_string()); }
+                        all.extend(self.check_remaining_db(db, ext, &rest).await?);
+                    }
+                    Ok(all)
+                }
+                (None, Some(out_id)) => {
+                    // out known, in unknown: traverse backward to find in nodes
+                    let query = format!("RETURN {}<-{}<-{}", out_id, ep.edge, in_table);
+                    let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    let unknown_alias = match ep.direction {
+                        Direction::Right => v1_alias,
+                        Direction::Left => v2_alias,
+                    };
+                    let mut all = Vec::new();
+                    for val in &nodes {
+                        let Some(id_str) = val.as_str() else { continue };
+                        if unknown_alias.is_some_and(|a| aliases.get(a).is_some_and(|k| k != id_str)) { continue; }
+                        let mut ext = aliases.clone();
+                        if let Some(a) = unknown_alias { ext.entry(a.to_string()).or_insert_with(|| id_str.to_string()); }
+                        all.extend(self.check_remaining_db(db, ext, &rest).await?);
+                    }
+                    Ok(all)
+                }
+                _ => Ok(vec![]),
+            }
+        })
+    }
+
     fn compile_action_query(&self) -> String {
         let alias_map: HashMap<_, _> = self.edge_patterns.iter()
             .flat_map(|ep| [&ep.v1_alias_info.alias, &ep.v2_alias_info.alias])
@@ -217,10 +365,6 @@ impl PatternCompiler {
     fn output_select_clause(&self) -> String {
         let exprs = self.output_select_expr();
         if exprs.is_empty() { "*".to_string() } else { exprs.join(", ") }
-    }
-
-    pub fn result_query(&self, table: &str) -> String {
-        format!("SELECT {} FROM {table}", self.output_select_clause())
     }
 
     pub fn output_select_expr(&self) -> Vec<String> {
@@ -270,104 +414,6 @@ impl PatternCompiler {
         (let_lines, format!(" CONTENT {{ {} }}", content_fields.join(", ")))
     }
 
-    fn compile_event(&self, trigger_index: usize, trigger_edge: &EdgePattern) -> String {
-        let mut alias_map = HashMap::new();
-        let mut let_lines = Vec::new();
-        Self::assign_edge_aliases(trigger_edge, "$after", &mut alias_map, &mut let_lines);
-
-        let remaining: Vec<usize> = (0..self.edge_patterns.len()).filter(|&i| i != trigger_index).collect();
-        let checks = self.compile_checks(&mut alias_map, &remaining);
-
-        let body = [let_lines.join(";\n        "), checks]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(";\n        ");
-
-        format!(
-            "DEFINE EVENT pattern_check_{trigger_index} ON TABLE {table} WHEN $event = \"CREATE\" THEN {{\n        {body};\n    }}",
-            table = trigger_edge.edge,
-        )
-    }
-
-    /// SurrealDB RELATE A->edge->B stores: in=A, out=B
-    fn assign_edge_aliases(
-        edge: &EdgePattern,
-        source: &str,
-        alias_map: &mut HashMap<String, String>,
-        let_lines: &mut Vec<String>,
-    ) {
-        let (v1_field, v2_field) = match edge.direction {
-            Direction::Right => ("`in`", "out"),
-            Direction::Left => ("out", "`in`"),
-        };
-        if let Some(a) = &edge.v1_alias_info.alias {
-            let var = format!("$alias_{a}");
-            let_lines.push(format!("LET {var} = {source}.{v1_field}"));
-            alias_map.insert(a.clone(), var);
-        }
-        if let Some(a) = &edge.v2_alias_info.alias {
-            let var = format!("$alias_{a}");
-            let_lines.push(format!("LET {var} = {source}.{v2_field}"));
-            alias_map.insert(a.clone(), var);
-        }
-    }
-
-    fn edge_alias_fields(edge: &EdgePattern) -> (Option<&str>, Option<&str>) {
-        match edge.direction {
-            Direction::Right => (edge.v1_alias_info.alias.as_deref(), edge.v2_alias_info.alias.as_deref()),
-            Direction::Left => (edge.v2_alias_info.alias.as_deref(), edge.v1_alias_info.alias.as_deref()),
-        }
-    }
-
-    /// Compiles pattern checks using SurrealDB graph traversal (GraphEdgeScan).
-    ///
-    /// Convention: RELATE A->edge->B stores in=A, out=B
-    fn compile_checks(&self, alias_map: &mut HashMap<String, String>, remaining: &[usize]) -> String {
-        if remaining.is_empty() { return self.compile_action(alias_map); }
-
-        let (pos, &edge_idx) = remaining.iter().enumerate()
-            .find(|&(_, &idx)| {
-                let (in_a, out_a) = Self::edge_alias_fields(&self.edge_patterns[idx]);
-                in_a.is_some_and(|a| alias_map.contains_key(a)) || out_a.is_some_and(|a| alias_map.contains_key(a))
-            })
-            .expect("Pattern has disconnected edges — no resolvable edge found");
-
-        let mut rest = remaining.to_vec();
-        rest.remove(pos);
-
-        let edge = &self.edge_patterns[edge_idx];
-        let (in_alias, out_alias) = Self::edge_alias_fields(edge);
-        let (in_table, out_table) = match edge.direction {
-            Direction::Right => (&edge.v1_table, &edge.v2_table),
-            Direction::Left => (&edge.v2_table, &edge.v1_table),
-        };
-        let in_known = in_alias.is_some_and(|a| alias_map.contains_key(a));
-        let out_known = out_alias.is_some_and(|a| alias_map.contains_key(a));
-        let edge_name = &edge.edge;
-
-        if in_known && out_known {
-            let in_val = alias_map[in_alias.unwrap()].clone();
-            let out_val = alias_map[out_alias.unwrap()].clone();
-            let next = self.compile_checks(alias_map, &rest);
-            format!("IF {out_val} IN {in_val}->{edge_name}->{out_table} {{\n        {next}\n    }}")
-        } else if !in_known && in_alias.is_some() {
-            let out_val = alias_map[out_alias.unwrap()].clone();
-            let unknown = in_alias.unwrap();
-            let var = format!("$alias_{unknown}");
-            alias_map.insert(unknown.to_string(), var.clone());
-            let next = self.compile_checks(alias_map, &rest);
-            format!("FOR {var} IN {out_val}<-{edge_name}<-{in_table} {{\n        {next};\n    }}")
-        } else {
-            let in_val = alias_map[in_alias.unwrap()].clone();
-            let unknown = out_alias.unwrap();
-            let var = format!("$alias_{unknown}");
-            alias_map.insert(unknown.to_string(), var.clone());
-            let next = self.compile_checks(alias_map, &rest);
-            format!("FOR {var} IN {in_val}->{edge_name}->{out_table} {{\n        {next};\n    }}")
-        }
-    }
-
     fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
         let (content_lets, content) = self.compile_content(alias_map);
         let mut lines = content_lets;
@@ -405,15 +451,12 @@ mod tests {
 
         let statements = compiler.compile();
 
-        assert!(statements.iter().any(|s| s.contains("DEFINE TABLE acted_and_directed CHANGEFEED")));
+        // CHANGEFEED on input edge tables only
+        assert!(statements.iter().any(|s| s.contains("DEFINE TABLE acted_in CHANGEFEED")));
+        assert!(statements.iter().any(|s| s.contains("DEFINE TABLE directed CHANGEFEED")));
+        // No CHANGEFEED on output table (results are returned directly, not polled)
+        assert!(!statements.iter().any(|s| s.contains("acted_and_directed")));
         assert!(!statements.iter().any(|s| s.contains("DEFINE INDEX")));
-
-        let events: Vec<_> = statements.iter().filter(|s| s.contains("DEFINE EVENT")).collect();
-        assert_eq!(events.len(), 2);
-        for evt in &events {
-            assert!(evt.contains("RELATE"));
-            assert!(evt.contains("->") && evt.contains("IN "), "Events should use graph traversal");
-        }
 
         println!("Generated statements:");
         for s in &statements {
@@ -422,11 +465,10 @@ mod tests {
     }
 
     async fn count_results(db: &Surreal<Any>, table: &str) -> usize {
-        let mut result = db
+        let Ok(mut result) = db
             .query(format!("SELECT count() as c FROM {table} GROUP ALL"))
-            .await
-            .unwrap();
-        let row: Option<serde_json::Value> = result.take(0).unwrap();
+            .await else { return 0 };
+        let row: Option<serde_json::Value> = result.take(0).unwrap_or(None);
         row.and_then(|v| v["c"].as_u64()).unwrap_or(0) as usize
     }
 
@@ -452,23 +494,21 @@ mod tests {
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
         db.query("RELATE person:1->directed->movie:1").await.unwrap();
 
+        compiler.catch_up(&db).await.unwrap();
+
         let exprs = compiler.output_select_expr();
         assert_eq!(
             exprs,
             vec!["<string>movieId as movieId", "movie", "<string>personId as personId", "actor"]
         );
 
-        let count = count_results(&db, "acted_and_directed").await;
-        println!("Match count: {count}");
-        assert_eq!(count, 1);
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1);
 
         let mut result = db.query("SELECT movie, actor FROM acted_and_directed").await.unwrap();
         let rows: Vec<serde_json::Value> = result.take(0).unwrap();
         assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        println!("Row: {row}");
-        assert_eq!(row["movie"], "Unforgiven");
-        assert_eq!(row["actor"], "Clint Eastwood");
+        assert_eq!(rows[0]["movie"], "Unforgiven");
+        assert_eq!(rows[0]["actor"], "Clint Eastwood");
     }
 
     #[tokio::test]
@@ -491,10 +531,14 @@ mod tests {
         db.query("CREATE person:1 SET name = 'Clint Eastwood'").await.unwrap();
         db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
 
+        // Partial pattern — no match yet
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 0);
 
+        // Complete pattern — match found
         db.query("RELATE person:1->directed->movie:1").await.unwrap();
+        compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 1);
     }
 
@@ -514,13 +558,12 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:1, movie:1").await.unwrap();
 
+        // Insert directed FIRST, then acted_in — order doesn't matter for catch_up
         db.query("RELATE person:1->directed->movie:1").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 0);
-
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 1);
     }
 
@@ -540,15 +583,16 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:1, person:2, movie:1, movie:2").await.unwrap();
 
+        // Person 1 acted, Person 2 directed — different people, no match
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
         db.query("RELATE person:2->directed->movie:1").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 0, "Different people should not match");
-
+        // Person 1 directed different movie — no match
         db.query("RELATE person:1->directed->movie:2").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 0, "Different movies should not match");
+
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 0, "No valid pattern should match");
     }
 
     #[tokio::test]
@@ -567,7 +611,6 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:1, person:2, movie:1, movie:2").await.unwrap();
 
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
@@ -575,6 +618,7 @@ mod tests {
         db.query("RELATE person:2->acted_in->movie:2").await.unwrap();
         db.query("RELATE person:2->directed->movie:2").await.unwrap();
 
+        compiler.catch_up(&db).await.unwrap();
         assert_eq!(count_results(&db, "acted_and_directed").await, 2, "Should have two matches");
     }
 
@@ -594,16 +638,15 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:1, movie:1, person:2, movie:2").await.unwrap();
 
         db.query("RELATE movie:1<-acted_in<-person:1").await.unwrap();
         db.query("RELATE person:1->directed->movie:1").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 1, "First pair should match");
-
         db.query("RELATE movie:2<-acted_in<-person:2").await.unwrap();
         db.query("RELATE person:2->directed->movie:2").await.unwrap();
-        assert_eq!(count_results(&db, "acted_and_directed").await, 2, "Second pair should also match");
+
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 2, "Both pairs should match");
     }
 
     #[tokio::test]
@@ -622,20 +665,15 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:190, movie:1, movie:2").await.unwrap();
 
         db.query("RELATE person:190->directed:[person:190, movie:1]->movie:1").await.unwrap();
         db.query("RELATE movie:1<-acted_in:[movie:1, person:190]<-person:190").await.unwrap();
-        let c1 = count_results(&db, "acted_and_directed").await;
-        println!("After pair 1: {c1} matches");
-
         db.query("RELATE person:190->directed:[person:190, movie:2]->movie:2").await.unwrap();
         db.query("RELATE movie:2<-acted_in:[movie:2, person:190]<-person:190").await.unwrap();
-        let c2 = count_results(&db, "acted_and_directed").await;
-        println!("After pair 2: {c2} matches");
 
-        assert_eq!(c2, 2, "Should have two matches");
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 2, "Should have two matches");
     }
 
     #[tokio::test]
@@ -654,20 +692,16 @@ mod tests {
         .unwrap();
 
         compiler.execute(&db).await.unwrap();
-
         db.query("CREATE person:190, person:500, movie:1, movie:2").await.unwrap();
 
-        db.query("RELATE person:190->directed:[person:190, movie:1]->movie:1 CONTENT {timestamp: '2020-01-01T21:22:23+00:00'}").await.unwrap();
-        db.query("RELATE movie:1<-acted_in:[movie:1, person:190]<-person:190 CONTENT {timestamp: '2020-01-01T21:22:23+00:00'}").await.unwrap();
-        let c = count_results(&db, "acted_and_directed").await;
-        println!("After pair 1: {c}");
+        db.query("RELATE person:190->directed:[person:190, movie:1]->movie:1").await.unwrap();
+        db.query("RELATE movie:1<-acted_in:[movie:1, person:190]<-person:190").await.unwrap();
+        db.query("RELATE person:190->directed:[person:190, movie:2]->movie:2").await.unwrap();
+        db.query("RELATE movie:1<-acted_in:[movie:1, person:500]<-person:500").await.unwrap();
+        db.query("RELATE movie:2<-acted_in:[movie:2, person:190]<-person:190").await.unwrap();
 
-        db.query("RELATE person:190->directed:[person:190, movie:2]->movie:2 CONTENT {timestamp: '2020-01-01T21:22:23+00:00'}").await.unwrap();
-        db.query("RELATE movie:1<-acted_in:[movie:1, person:500]<-person:500 CONTENT {timestamp: '2020-01-01T21:22:23+00:00'}").await.unwrap();
-        db.query("RELATE movie:2<-acted_in:[movie:2, person:190]<-person:190 CONTENT {timestamp: '2020-01-01T21:22:23+00:00'}").await.unwrap();
-        let c = count_results(&db, "acted_and_directed").await;
-        println!("After all: {c}");
-        assert_eq!(c, 2, "Should have two matches");
+        compiler.catch_up(&db).await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 2, "Should have two matches");
     }
 
     #[tokio::test]
@@ -971,10 +1005,77 @@ mod tests {
         db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
         db.query("RELATE person:1->directed->movie:1").await.unwrap();
 
+        compiler.catch_up(&db).await.unwrap();
+
         assert_eq!(count_results(&db, "acted_and_directed").await, 1, "First action table should have a match");
         assert_eq!(count_results(&db, "has_actor_director").await, 1, "Second action table should have a match");
 
         let results = compiler.query_results(&db).await.unwrap();
         assert_eq!(results.len(), 2, "query_results should return from both action tables");
+    }
+
+    #[tokio::test]
+    async fn test_check_edge_per_edge_matching() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as actor
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+
+        // Per-edge check: directed doesn't exist yet, no match
+        compiler.check_edge(&db, "acted_in", "person:1", "movie:1").await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 0);
+
+        db.query("RELATE person:1->directed->movie:1").await.unwrap();
+
+        // Per-edge check: now both exist, should match
+        compiler.check_edge(&db, "directed", "person:1", "movie:1").await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_check_edge_three_edge_pattern() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+
+        let compiler = PatternCompiler::new(
+            r#"
+                /
+                    u:user->has_rated->m:movie
+                    m:movie<-acted_in<-p:person
+                    p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+        )
+        .unwrap();
+
+        compiler.execute(&db).await.unwrap();
+
+        db.query("CREATE user:1").await.unwrap();
+        db.query("CREATE movie:1 SET title = 'X'").await.unwrap();
+        db.query("CREATE person:1 SET name = 'A'").await.unwrap();
+        db.query("CREATE person:2 SET name = 'B'").await.unwrap();
+        db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+        db.query("RELATE person:1->directed->movie:1").await.unwrap();
+        db.query("RELATE person:2->acted_in->movie:1").await.unwrap();
+        db.query("RELATE user:1->has_rated->movie:1").await.unwrap();
+
+        // Per-edge check on has_rated — only person:1 acted AND directed
+        compiler.check_edge(&db, "has_rated", "user:1", "movie:1").await.unwrap();
+        assert_eq!(count_results(&db, "acted_and_directed").await, 1);
     }
 }

@@ -2,6 +2,15 @@ use regex::Regex;
 use std::sync::LazyLock;
 use surrealdb::types::{Array, RecordId, RecordIdKey, Value};
 
+/// Parse a SurrealDB record ID string (e.g. "person:1") into a RecordId.
+pub fn parse_record_id(s: &str) -> RecordId {
+    let (table, key_str) = s.split_once(':').expect("Invalid record ID format");
+    let key = key_str.parse::<i64>()
+        .map(RecordIdKey::Number)
+        .unwrap_or_else(|_| RecordIdKey::String(key_str.to_string()));
+    RecordId::new(table, key)
+}
+
 static RE_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"->|<-").unwrap());
 
 pub fn get_relations(input: String) -> Result<Vec<String>, String> {

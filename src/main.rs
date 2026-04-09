@@ -10,6 +10,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::io::Write;
 use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -19,7 +20,7 @@ use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
-use tracing::error;
+use tracing::{debug, error};
 
 mod cli;
 mod database;
@@ -170,42 +171,84 @@ fn format_line(value: &serde_json::Value, show_time: bool) -> String {
     }
 }
 
+/// Print a match line immediately, bypassing any stdout buffering.
+fn print_match(mp: &MultiProgress, line: &str) {
+    mp.suspend(|| {
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    });
+}
+
+/// A new edge detected via CHANGEFEED.
+struct NewEdge {
+    table: String,
+    in_id: String,
+    out_id: String,
+}
+
+/// Polls CHANGEFEED for a table, advances versionstamp. Returns new edge records.
+async fn poll_changefeed(db: &Surreal<Any>, table: &str, vs: &mut u64) -> Vec<NewEdge> {
+    let Ok(mut result) = db.query(format!(
+        "SHOW CHANGES FOR TABLE {table} SINCE {vs}"
+    )).await else { return vec![] };
+
+    let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
+    let mut edges = Vec::new();
+    for row in &rows {
+        if let Some(v) = row["versionstamp"].as_u64() { *vs = v + 1; }
+        for change in row["changes"].as_array().into_iter().flatten() {
+            let Some(obj) = change.get("update").and_then(|r| r.as_object()) else { continue };
+            if let (Some(in_val), Some(out_val)) = (obj.get("in").and_then(|v| v.as_str()), obj.get("out").and_then(|v| v.as_str())) {
+                edges.push(NewEdge {
+                    table: table.to_string(),
+                    in_id: in_val.to_string(),
+                    out_id: out_val.to_string(),
+                });
+            }
+        }
+    }
+    edges
+}
+
+/// Unified poller: monitors input edge CHANGEFEEDs for pattern matching,
+/// and output table CHANGEFEEDs for streaming results to stdout.
 async fn run_poller(
     db: Surreal<Any>,
-    tables: Vec<String>,
+    compilers: Arc<Vec<PatternCompiler>>,
     stop: Arc<AtomicBool>,
     match_count: Arc<AtomicUsize>,
     mp: MultiProgress,
     show_time: bool,
 ) {
+    let input_tables: Vec<String> = {
+        let mut tables: Vec<String> = compilers.iter().flat_map(|c| c.input_edge_tables()).collect();
+        tables.sort();
+        tables.dedup();
+        tables
+    };
+
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let mut versionstamps = vec![0u64; tables.len()];
+    let mut input_vs = vec![0u64; input_tables.len()];
 
     loop {
         ticker.tick().await;
         if stop.load(Ordering::Relaxed) { break; }
 
-        for (i, table) in tables.iter().enumerate() {
-            let Ok(mut result) = db.query(format!(
-                "SHOW CHANGES FOR TABLE {table} SINCE {} LIMIT 1000",
-                versionstamps[i]
-            )).await else { continue };
-
-            let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-            for row in &rows {
-                if let Some(vs) = row["versionstamp"].as_u64() {
-                    versionstamps[i] = vs + 1;
-                }
-                for change in row["changes"].as_array().into_iter().flatten() {
-                    let Some(obj) = change.get("update").and_then(|r| r.as_object()) else { continue };
-                    if !obj.contains_key("id") { continue; }
-                    let filtered: serde_json::Map<_, _> = obj.iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "id" | "in" | "out"))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    let output = serde_json::Value::Object(filtered);
-                    mp.suspend(|| println!("{}", format_line(&output, show_time)));
-                    match_count.fetch_add(1, Ordering::Relaxed);
+        // Detect new input edges → per-edge pattern matching → print immediately
+        let mut new_edges = Vec::new();
+        for (i, table) in input_tables.iter().enumerate() {
+            new_edges.extend(poll_changefeed(&db, table, &mut input_vs[i]).await);
+        }
+        if !new_edges.is_empty() {
+            debug!("{} new edges detected, running pattern matching...", new_edges.len());
+            for edge in &new_edges {
+                for c in compilers.iter() {
+                    if let Ok(matches) = c.check_edge(&db, &edge.table, &edge.in_id, &edge.out_id).await {
+                        for row in &matches {
+                            print_match(&mp, &format_line(row, show_time));
+                            match_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -237,12 +280,13 @@ async fn run_pipeline(
     ).unwrap().progress_chars("##-");
     let show_time = std::env::var("RUST_LOG").is_ok();
 
-    let mut compilers = Vec::new();
+    let mut compilers_vec = Vec::new();
     for pattern in &config.patterns {
         let compiler = PatternCompiler::new(&pattern.r#match).expect("Unable to compile pattern");
         compiler.execute(db).await.expect("Unable to execute pattern DDL");
-        compilers.push(compiler);
+        compilers_vec.push(compiler);
     }
+    let compilers = Arc::new(compilers_vec);
 
     let mut handles = Vec::new();
     for (path, group) in &config.sources.iter().chunk_by(|s| resolve_path(&s.path, variables)) {
@@ -288,48 +332,39 @@ async fn run_pipeline(
         }
     }
 
-    let action_tables: Vec<_> = compilers.iter().flat_map(|c| c.action_tables()).collect();
+    let has_actions = compilers.iter().any(|c| !c.action_tables().is_empty());
     let match_count = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    let poller = if !action_tables.is_empty() {
-        let (db, tables, stp, mc, mp) = (db.clone(), action_tables.clone(), stop.clone(), match_count.clone(), m.clone());
-        Some(tokio::spawn(run_poller(db, tables, stp, mc, mp, show_time)))
+    let poller = if has_actions {
+        let (db, cs, stp, mc, mp) = (db.clone(), compilers.clone(), stop.clone(), match_count.clone(), m.clone());
+        Some(tokio::spawn(run_poller(db, cs, stp, mc, mp, show_time)))
     } else {
         None
     };
 
     for h in handles { h.await.expect("Task failed"); }
 
-    for compiler in &compilers {
-        compiler.catch_up(db).await.expect("Catch-up query failed");
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Stop the poller
     stop.store(true, Ordering::Relaxed);
     if let Some(p) = poller { p.await.expect("Poller failed"); }
 
-    // Collect final results
-    let result_queries: Vec<_> = compilers.iter()
-        .flat_map(|c| c.action_tables().into_iter().map(|t| c.result_query(&t)))
-        .collect();
-    let mut results = Vec::new();
-    for query in &result_queries {
-        let mut r = db.query(query.as_str()).await.expect("Unable to query results");
-        results.extend(r.take::<Vec<serde_json::Value>>(0).unwrap_or_default());
-    }
-    for compiler in &compilers {
-        if compiler.action_tables().is_empty() {
-            results.extend(compiler.query_results(db).await.expect("Unable to query results"));
-        }
+    // Final sweep: catch_up creates any action edges the poller missed
+    for c in compilers.iter() {
+        c.catch_up(db).await.expect("Match check failed");
     }
 
+    // Collect all results and print any not already shown by the poller
     let already = match_count.load(Ordering::Relaxed);
-    if results.len() > already {
-        for row in results.iter().skip(already) {
-            m.suspend(|| println!("{}", format_line(row, show_time)));
-        }
-    } else if results.is_empty() && already == 0 {
-        m.suspend(|| println!("No matches found."));
+    let mut results = Vec::new();
+    for c in compilers.iter() {
+        results.extend(c.query_results(db).await.unwrap_or_default());
+    }
+    for row in results.iter().skip(already) {
+        print_match(&m, &format_line(row, show_time));
+    }
+    if results.is_empty() && already == 0 {
+        print_match(&m, "No matches found.");
     }
 
     results
