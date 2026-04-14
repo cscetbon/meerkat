@@ -24,14 +24,28 @@ pub struct AliasInfo {
 pub struct EdgePattern {
     pub v1_alias_info: AliasInfo,
     pub v1_table: String,
+    pub v1_filter: Option<String>,
     pub edge: String,
+    pub edge_alternatives: Vec<String>,
+    pub is_wildcard: bool,
+    pub edge_filter: Option<String>,
     pub conditions: Option<String>,
     pub direction: Direction,
     pub v2_alias_info: AliasInfo,
     pub v2_table: String,
+    pub v2_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct VertexPattern {
+    pub alias: String,
+    pub table: String,
+    pub filter: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
 pub enum Pattern {
     Edge(EdgePattern),
+    Vertex(VertexPattern),
 }

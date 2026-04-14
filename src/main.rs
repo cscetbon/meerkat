@@ -4,23 +4,22 @@ extern crate pest_derive;
 use crate::utils::get_node_id;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
-use pattern::compiler::PatternCompiler;
-use std::collections::HashMap;
+use pattern::compiler::{PatternCompiler, TriggerContext};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::io::Write;
 use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::opt::Resource;
 use surrealdb::types::ToSql;
 use tokio::sync::Notify;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
-use tracing::{debug, error};
+use tracing::error;
 
 mod cli;
 mod database;
@@ -30,6 +29,14 @@ mod pattern;
 mod prelude;
 mod utils;
 
+/// Map of touched edge connections `(table, in_id, out_id)` to their `before_state` captured at write time.
+/// `None` = genuinely new edge; `Some(old)` = updated edge.
+type TouchedEdgeMap = Arc<Mutex<HashMap<(String, String, String), Option<serde_json::Value>>>>;
+
+/// Map of touched vertex IDs (e.g. "person:1") to their `before_state` captured at write time.
+/// `None` = genuinely new vertex; `Some(old)` = updated vertex.
+type TouchedVertexMap = Arc<Mutex<HashMap<String, Option<serde_json::Value>>>>;
+
 async fn scrape_source_data(
     path: String,
     tx: async_broadcast::Sender<serde_json::Value>,
@@ -37,7 +44,9 @@ async fn scrape_source_data(
     bar: ProgressBar,
 ) {
     notify.notified().await;
-    let file = tokio::fs::File::open(&path).await.expect("Unable to open file");
+    let file = tokio::fs::File::open(&path)
+        .await
+        .expect("Unable to open file");
     let mut rdr = csv_async::AsyncReader::from_reader(tokio::io::BufReader::new(file));
     let headers = rdr.headers().await.expect("Unable to read headers").clone();
     bar.set_position(headers.position().unwrap().byte());
@@ -58,10 +67,13 @@ async fn scrape_source_data(
             })
             .collect();
 
-        json_map.insert("_meerkat_meta".to_string(), serde_json::json!({
-            "source": path,
-            "csv": { "row_index": row_index, "byte_offset": byte_offset },
-        }));
+        json_map.insert(
+            "_meerkat_meta".to_string(),
+            serde_json::json!({
+                "source": path,
+                "csv": { "row_index": row_index, "byte_offset": byte_offset },
+            }),
+        );
 
         bar.set_position(byte_offset);
         row_index = row_index.saturating_add(1);
@@ -80,9 +92,14 @@ async fn scrape_source_data(
 
 fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
     let base: chrono::DateTime<chrono::Utc> =
-        chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap().into();
+        chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+            .unwrap()
+            .into();
     let meta = content.get("_meerkat_meta");
-    let source = meta.and_then(|m| m.get("source")).and_then(|v| v.as_str()).unwrap_or("");
+    let source = meta
+        .and_then(|m| m.get("source"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
     // FNV-1a 64-bit hash for a per-file time offset
     let hash = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
@@ -93,7 +110,8 @@ fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::
     let row_millis = csv
         .and_then(|c| c.get("byte_offset").or_else(|| c.get("row_index")))
         .and_then(|v| v.as_u64())
-        .unwrap_or(0) % 86_400_000;
+        .unwrap_or(0)
+        % 86_400_000;
 
     base + chrono::Duration::seconds((hash % 86_400) as i64)
         + chrono::Duration::milliseconds(row_millis as i64)
@@ -112,12 +130,20 @@ fn handle_timestamp(content: &mut serde_json::Value) {
                 .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
             _ => None,
         };
-        map.insert("timestamp".to_string(), parsed.unwrap_or(fallback).to_rfc3339().into());
+        map.insert(
+            "timestamp".to_string(),
+            parsed.unwrap_or(fallback).to_rfc3339().into(),
+        );
     }
 }
 
-async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
+async fn upsert_vertex(
+    vertex: &serde_json::Value,
+    db: &Surreal<Any>,
+    touched_vertices: &TouchedVertexMap,
+) {
     let vertex_id = get_node_id(vertex, "id");
+    let id_sql = vertex_id.to_sql();
     let mut content = vertex["content"].clone();
     handle_timestamp(&mut content);
 
@@ -126,16 +152,40 @@ async fn upsert_vertex(vertex: &serde_json::Value, db: &Surreal<Any>) {
         .map(jitter)
         .take(10);
 
-    if let Err(err) = Retry::spawn(strategy, || async {
-        db.upsert(Resource::from(&vertex_id)).merge(content.clone()).await
-    }).await {
-        error!("Failed to upsert vertex '{}': {}", vertex_id.to_sql(), err);
+    // Use raw UPSERT ... RETURN BEFORE to capture before_state for vertex trigger detection
+    let content_str = serde_json::to_string(&content).unwrap_or_default();
+    match Retry::spawn(strategy, || {
+        let query_str = format!("UPSERT {id_sql} MERGE {content_str} RETURN BEFORE");
+        async { db.query(query_str).await }
+    })
+    .await
+    {
+        Ok(mut response) => {
+            let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
+            let before_state = if before.is_none() || before.as_ref().is_some_and(|v| v.is_null()) {
+                None
+            } else {
+                before
+            };
+            touched_vertices
+                .lock()
+                .unwrap()
+                .insert(id_sql, before_state);
+        }
+        Err(err) => {
+            error!("Failed to upsert vertex '{}': {}", id_sql, err);
+        }
     }
 }
 
-async fn process_graph(graph_data: &serde_json::Value, db: &Surreal<Any>) {
+async fn process_graph(
+    graph_data: &serde_json::Value,
+    db: &Surreal<Any>,
+    touched_edges: &TouchedEdgeMap,
+    touched_vertices: &TouchedVertexMap,
+) {
     for vertex in graph_data["vertices"].as_array().into_iter().flatten() {
-        upsert_vertex(vertex, db).await;
+        upsert_vertex(vertex, db, touched_vertices).await;
     }
     for edge in graph_data["edges"].as_array().into_iter().flatten() {
         let from = get_node_id(edge, "from").to_sql();
@@ -144,16 +194,44 @@ async fn process_graph(graph_data: &serde_json::Value, db: &Surreal<Any>) {
         let direction = edge["direction"].as_str().unwrap();
         let mut content = edge["content"].clone();
         handle_timestamp(&mut content);
-        if let Some(m) = content.as_object_mut() { m.remove("id"); }
+        if let Some(m) = content.as_object_mut() {
+            m.remove("id");
+        }
         let relation = format!("{from}{direction}{id}{direction}{to}");
-        if let Err(err) = db.query(format!("RELATE {relation} CONTENT {content}")).await {
-            error!("Failed to create edge {relation}: {err}");
+        match db
+            .query(format!("RELATE {relation} CONTENT {content} RETURN BEFORE"))
+            .await
+        {
+            Ok(mut response) => {
+                // Capture before_state: None = new edge, Some(old) = updated edge
+                let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
+                let before_state =
+                    if before.is_none() || before.as_ref().is_some_and(|v| v.is_null()) {
+                        None
+                    } else {
+                        before
+                    };
+                let table = id.split_once(':').map(|(t, _)| t).unwrap_or("").to_string();
+                let (in_id, out_id) = if direction == "<-" {
+                    (to.clone(), from.clone())
+                } else {
+                    (from.clone(), to.clone())
+                };
+                touched_edges
+                    .lock()
+                    .unwrap()
+                    .insert((table, in_id, out_id), before_state);
+            }
+            Err(err) => error!("Failed to create edge {relation}: {err}"),
         }
     }
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
-    let p = variables.get(path).cloned().unwrap_or_else(|| path.to_string());
+    let p = variables
+        .get(path)
+        .cloned()
+        .unwrap_or_else(|| path.to_string());
     match p.strip_prefix('~') {
         Some(rest) => {
             let suffix = rest.to_string();
@@ -179,88 +257,72 @@ fn print_match(mp: &MultiProgress, line: &str) {
     });
 }
 
-/// A new edge detected via CHANGEFEED.
-struct NewEdge {
-    table: String,
-    in_id: String,
-    out_id: String,
-}
-
-/// Polls CHANGEFEED for a table, advances versionstamp. Returns new edge records.
-async fn poll_changefeed(db: &Surreal<Any>, table: &str, vs: &mut u64) -> Vec<NewEdge> {
-    let Ok(mut result) = db.query(format!(
-        "SHOW CHANGES FOR TABLE {table} SINCE {vs}"
-    )).await else { return vec![] };
-
-    let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-    let mut edges = Vec::new();
-    for row in &rows {
-        if let Some(v) = row["versionstamp"].as_u64() { *vs = v + 1; }
-        for change in row["changes"].as_array().into_iter().flatten() {
-            let Some(obj) = change.get("update").and_then(|r| r.as_object()) else { continue };
-            if let (Some(in_val), Some(out_val)) = (obj.get("in").and_then(|v| v.as_str()), obj.get("out").and_then(|v| v.as_str())) {
-                edges.push(NewEdge {
-                    table: table.to_string(),
-                    in_id: in_val.to_string(),
-                    out_id: out_val.to_string(),
-                });
-            }
-        }
-    }
-    edges
-}
-
-/// Unified poller: monitors input edge CHANGEFEEDs for pattern matching,
-/// and output table CHANGEFEEDs for streaming results to stdout.
+/// Unified poller: drains `touched_edges` and `touched_vertices` written during
+/// ingestion and runs per-edge / per-vertex pattern matching.
 async fn run_poller(
     db: Surreal<Any>,
     compilers: Arc<Vec<PatternCompiler>>,
     stop: Arc<AtomicBool>,
-    match_count: Arc<AtomicUsize>,
+    printed: Arc<Mutex<HashSet<String>>>,
     mp: MultiProgress,
     show_time: bool,
+    touched_edges: TouchedEdgeMap,
+    touched_vertices: TouchedVertexMap,
 ) {
-    let input_tables: Vec<String> = {
-        let mut tables: Vec<String> = compilers.iter().flat_map(|c| c.input_edge_tables()).collect();
-        tables.sort();
-        tables.dedup();
-        tables
-    };
-
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let mut input_vs = vec![0u64; input_tables.len()];
-
     loop {
         ticker.tick().await;
-        if stop.load(Ordering::Relaxed) { break; }
+        let should_stop = stop.load(Ordering::Relaxed);
 
-        // Detect new input edges → per-edge pattern matching → print immediately
-        let mut new_edges = Vec::new();
-        for (i, table) in input_tables.iter().enumerate() {
-            new_edges.extend(poll_changefeed(&db, table, &mut input_vs[i]).await);
-        }
-        if !new_edges.is_empty() {
-            debug!("{} new edges detected, running pattern matching...", new_edges.len());
-            for edge in &new_edges {
-                for c in compilers.iter() {
-                    if let Ok(matches) = c.check_edge(&db, &edge.table, &edge.in_id, &edge.out_id).await {
-                        for row in &matches {
-                            print_match(&mp, &format_line(row, show_time));
-                            match_count.fetch_add(1, Ordering::Relaxed);
-                        }
+        // Drain touched_edges — edge create/update triggers
+        let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
+        for ((table, in_id, out_id), before_state) in edge_entries {
+            let trigger = TriggerContext::EdgeTrigger {
+                before_state: before_state.clone(),
+            };
+            for c in compilers.iter() {
+                if let Ok(matches) = c
+                    .check_edge(&db, &table, &in_id, &out_id, trigger.clone())
+                    .await
+                {
+                    for row in &matches {
+                        let line = format_line(row, show_time);
+                        print_match(&mp, &line);
+                        printed.lock().unwrap().insert(line);
                     }
                 }
             }
+        }
+
+        // Drain touched_vertices — vertex create/update triggers
+        let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
+        for (vertex_id, before_state) in vertex_entries {
+            for c in compilers.iter() {
+                if let Ok(matches) = c.check_vertex(&db, &vertex_id, before_state.clone()).await {
+                    for row in &matches {
+                        let line = format_line(row, show_time);
+                        print_match(&mp, &line);
+                        printed.lock().unwrap().insert(line);
+                    }
+                }
+            }
+        }
+
+        if should_stop {
+            break;
         }
     }
 }
 
 fn parse_config(path: &str) -> Config {
     let content = std::fs::read_to_string(path).expect("could not read file");
-    let no_comments = content.lines()
+    let no_comments = content
+        .lines()
         .filter_map(|line| {
             let t = line.trim_end();
-            if t.trim_start().starts_with('#') { return None; }
+            if t.trim_start().starts_with('#') {
+                return None;
+            }
             Some(t.find('#').map_or(t, |p| &t[..p]))
         })
         .collect::<Vec<_>>()
@@ -277,25 +339,44 @@ async fn run_pipeline(
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
         "[{percent}%] {bar:100} {decimal_bytes:>10}/{decimal_total_bytes:10} {msg}",
-    ).unwrap().progress_chars("##-");
+    )
+    .unwrap()
+    .progress_chars("##-");
     let show_time = std::env::var("RUST_LOG").is_ok();
 
     let mut compilers_vec = Vec::new();
     for pattern in &config.patterns {
         let compiler = PatternCompiler::new(&pattern.r#match).expect("Unable to compile pattern");
-        compiler.execute(db).await.expect("Unable to execute pattern DDL");
+        compiler
+            .execute(db)
+            .await
+            .expect("Unable to execute pattern DDL");
         compilers_vec.push(compiler);
     }
     let compilers = Arc::new(compilers_vec);
+    let touched_edges: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
+    let touched_vertices: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
     let mut handles = Vec::new();
-    for (path, group) in &config.sources.iter().chunk_by(|s| resolve_path(&s.path, variables)) {
+    for (path, group) in &config
+        .sources
+        .iter()
+        .chunk_by(|s| resolve_path(&s.path, variables))
+    {
+        // Skip sources whose path still contains an unresolved variable
+        if path.contains('$') {
+            eprintln!("Skipping source with unresolved variable path: {path}");
+            continue;
+        }
         let sources: Vec<_> = group.collect();
         let counter = Arc::new(AtomicUsize::new(sources.len()));
         let notify = Arc::new(Notify::new());
         let (tx, rx) = async_broadcast::broadcast(100);
-        let metadata = tokio::fs::metadata(&path).await.expect("Unable to read metadata");
-        let bar = m.add(ProgressBar::new(metadata.len()))
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .expect("Unable to read metadata");
+        let bar = m
+            .add(ProgressBar::new(metadata.len()))
             .with_message(path.rsplit('/').next().unwrap_or("unknown").to_string());
         bar.set_style(style.clone());
 
@@ -311,20 +392,31 @@ async fn run_pipeline(
             let source_code = source.format.load.clone();
             let filter = source.format.filter.clone();
             let db = db.clone();
+            let touched_edges = touched_edges.clone();
+            let touched_vertices = touched_vertices.clone();
 
             handles.push(tokio::spawn(async move {
-                let mut program = match ingest::CompiledProgram::new(&source_code, filter.as_deref()) {
-                    Ok(p) => p,
-                    Err(_) => { error!("failed to compile source code, exiting..."); std::process::exit(1); }
-                };
-                if counter.fetch_sub(1, Ordering::SeqCst) == 1 { notify_l.notify_one(); }
+                let mut program =
+                    match ingest::CompiledProgram::new(&source_code, filter.as_deref()) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            error!("failed to compile source code, exiting...");
+                            std::process::exit(1);
+                        }
+                    };
+                if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    notify_l.notify_one();
+                }
 
                 let mut rx = rx;
                 while let Ok(msg) = rx.recv().await {
                     match program.resolve(serde_json::json!({ "msg": msg })) {
-                        Ok(resolved) => if let Some(graph_data) = resolved.get("_meerkat_") {
-                            process_graph(graph_data, &db).await;
-                        },
+                        Ok(resolved) => {
+                            if let Some(graph_data) = resolved.get("_meerkat_") {
+                                process_graph(graph_data, &db, &touched_edges, &touched_vertices)
+                                    .await;
+                            }
+                        }
                         Err(err) => error!("{err}"),
                     }
                 }
@@ -332,38 +424,87 @@ async fn run_pipeline(
         }
     }
 
-    let has_actions = compilers.iter().any(|c| !c.action_tables().is_empty());
-    let match_count = Arc::new(AtomicUsize::new(0));
+    let printed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let (db_p, cs, stp, pt, mp, te, tv) = (
+        db.clone(),
+        compilers.clone(),
+        stop.clone(),
+        printed.clone(),
+        m.clone(),
+        touched_edges.clone(),
+        touched_vertices.clone(),
+    );
+    let poller = tokio::spawn(run_poller(db_p, cs, stp, pt, mp, show_time, te, tv));
 
-    let poller = if has_actions {
-        let (db, cs, stp, mc, mp) = (db.clone(), compilers.clone(), stop.clone(), match_count.clone(), m.clone());
-        Some(tokio::spawn(run_poller(db, cs, stp, mc, mp, show_time)))
-    } else {
-        None
-    };
-
-    for h in handles { h.await.expect("Task failed"); }
+    for h in handles {
+        h.await.expect("Task failed");
+    }
 
     // Stop the poller
     stop.store(true, Ordering::Relaxed);
-    if let Some(p) = poller { p.await.expect("Poller failed"); }
+    poller.await.expect("Poller failed");
 
-    // Final sweep: catch_up creates any action edges the poller missed
+    // Drain any touched edges/vertices the poller didn't process on its
+    // final tick (race: ingestion may finish between the last drain and
+    // the should_stop check).
+    let remaining_edges: Vec<_> = touched_edges.lock().unwrap().drain().collect();
+    for ((table, in_id, out_id), before_state) in remaining_edges {
+        let trigger = TriggerContext::EdgeTrigger {
+            before_state: before_state.clone(),
+        };
+        for c in compilers.iter() {
+            if let Ok(matches) = c
+                .check_edge(db, &table, &in_id, &out_id, trigger.clone())
+                .await
+            {
+                for row in &matches {
+                    let line = format_line(row, show_time);
+                    print_match(&m, &line);
+                    printed.lock().unwrap().insert(line);
+                }
+            }
+        }
+    }
+    let remaining_vertices: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
+    for (vertex_id, before_state) in remaining_vertices {
+        for c in compilers.iter() {
+            if let Ok(matches) = c.check_vertex(db, &vertex_id, before_state.clone()).await {
+                for row in &matches {
+                    let line = format_line(row, show_time);
+                    print_match(&m, &line);
+                    printed.lock().unwrap().insert(line);
+                }
+            }
+        }
+    }
+
+    // Advance checkpoint past all processed edges so catch_up only
+    // scans the (near-empty) delta instead of every edge in the DB.
     for c in compilers.iter() {
-        c.catch_up(db).await.expect("Match check failed");
+        let _ = c.advance_checkpoint(db).await;
+    }
+
+    // Final safety-net sweep: catches anything truly missed (should be near-zero work).
+    for c in compilers.iter() {
+        let _catch_up_results = c.catch_up(db).await.expect("Match check failed");
     }
 
     // Collect all results and print any not already shown by the poller
-    let already = match_count.load(Ordering::Relaxed);
+    let already_printed: HashSet<String> = printed.lock().unwrap().clone();
     let mut results = Vec::new();
     for c in compilers.iter() {
         results.extend(c.query_results(db).await.unwrap_or_default());
     }
-    for row in results.iter().skip(already) {
-        print_match(&m, &format_line(row, show_time));
+    let mut any_printed = !already_printed.is_empty();
+    for row in &results {
+        let line = format_line(row, show_time);
+        if !already_printed.contains(&line) {
+            print_match(&m, &line);
+            any_printed = true;
+        }
     }
-    if results.is_empty() && already == 0 {
+    if !any_printed {
         print_match(&m, "No matches found.");
     }
 
@@ -375,18 +516,32 @@ async fn main() {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     if cli.config.is_empty() {
-        error!("Error: config parameter is unset and no default config file found (meerkat.y[a]ml)");
+        error!(
+            "Error: config parameter is unset and no default config file found (meerkat.y[a]ml)"
+        );
         std::process::exit(1);
     }
 
     let config = parse_config(&cli.config);
-    let variables: HashMap<_, _> = cli.variable.iter()
-        .filter_map(|v| v.split_once('=').map(|(k, val)| (format!("${k}"), val.to_string())))
+    let variables: HashMap<_, _> = cli
+        .variable
+        .iter()
+        .filter_map(|v| {
+            v.split_once('=')
+                .map(|(k, val)| (format!("${k}"), val.to_string()))
+        })
         .collect();
 
     let db = database::Database::new(
-        &cli.db_url, cli.db_ns, cli.db_name, cli.db_user, cli.db_password,
-    ).await.expect("Unable to connect to database").client;
+        &cli.db_url,
+        cli.db_ns,
+        cli.db_name,
+        cli.db_user,
+        cli.db_password,
+    )
+    .await
+    .expect("Unable to connect to database")
+    .client;
 
     println!("Searching for patterns...\n");
     run_pipeline(&config, &variables, &db).await;
@@ -425,7 +580,8 @@ Join,Acting,123,790,,Walt
 Join,Directing,123,790,,",
         );
 
-        let config: Config = serde_yaml::from_str(r#"
+        let config: Config = serde_yaml::from_str(
+            r#"
 sources:
   - type: file
     path: $data
@@ -469,7 +625,9 @@ patterns:
         m:movie<-acted_in<-p:person->directed->m:movie
         + p->acted_and_directed->m
       / -> m.title as movie, p.name as person
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
@@ -479,14 +637,531 @@ patterns:
         let _ = std::fs::remove_file(&csv_path);
 
         // Keanu (123) acted + directed both movies. Morgan (456) only acted.
-        assert_eq!(results.len(), 2, "Keanu acted+directed 2 movies, Morgan did not direct any");
+        assert_eq!(
+            results.len(),
+            2,
+            "Keanu acted+directed 2 movies, Morgan did not direct any"
+        );
 
-        let movies: Vec<&str> = results.iter().map(|r| r["movie"].as_str().unwrap()).collect();
+        let movies: Vec<&str> = results
+            .iter()
+            .map(|r| r["movie"].as_str().unwrap())
+            .collect();
         assert!(movies.contains(&"The Matrix"));
         assert!(movies.contains(&"Gran Torino"));
 
         for row in &results {
             assert_eq!(row["person"], "Keanu Reeves");
         }
+    }
+
+    /// E2E: vertex filter — only sensors with is_primary=true should match.
+    /// Two sensors both monitor AND alert on the same zone, but only the
+    /// primary sensor should produce a "full_coverage" action edge.
+    #[tokio::test]
+    async fn test_e2e_vertex_filter() {
+        let csv_path = write_temp_csv(
+            "meerkat_e2e_vertex_filter.csv",
+            "\
+Entity,Role,sensorId,zoneId,name,is_primary
+Sensor,,1,,Thermostat-A,true
+Sensor,,2,,Thermostat-B,false
+Zone,,,100,Server Room,
+Link,Monitors,1,100,,
+Link,Alerts,1,100,,
+Link,Monitors,2,100,,
+Link,Alerts,2,100,,",
+        );
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Sensor"
+      load: |
+        .id = record_id!("sensor", [msg.sensorId])
+        .name = msg.name
+        .is_primary = msg.is_primary
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Zone"
+      load: |
+        .id = record_id!("zone", [msg.zoneId])
+        .label = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Monitors"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->monitors->@zone
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Alerts"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->alerts_on->@zone
+
+patterns:
+  - match: |-
+      /
+        z:zone<-monitors<-s:sensor[WHERE is_primary == true]->alerts_on->z:zone
+        + s->full_coverage->z
+      / -> z.label as zone, s.name as sensor
+"#,
+        )
+        .unwrap();
+
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        let results = run_pipeline(&config, &variables, &db).await;
+        let _ = std::fs::remove_file(&csv_path);
+
+        // Only Thermostat-A (is_primary=true) should match
+        assert_eq!(
+            results.len(),
+            1,
+            "Only the primary sensor should match the vertex filter"
+        );
+        assert_eq!(results[0]["sensor"], "Thermostat-A");
+        assert_eq!(results[0]["zone"], "Server Room");
+    }
+
+    /// E2E: edge filter — only alert edges with severity='critical' should
+    /// produce matches. Two sensors alert on two zones with different
+    /// severities; only the critical one triggers the pattern.
+    #[tokio::test]
+    async fn test_e2e_edge_filter() {
+        let csv_path = write_temp_csv(
+            "meerkat_e2e_edge_filter.csv",
+            "\
+Entity,Role,sensorId,zoneId,name,severity
+Sensor,,1,,Thermostat-A,
+Sensor,,2,,Thermostat-B,
+Zone,,,100,Server Room,
+Zone,,,200,Lab,
+Link,Monitors,1,100,,
+Link,Alerts,1,100,,critical
+Link,Monitors,2,200,,
+Link,Alerts,2,200,,warning",
+        );
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Sensor"
+      load: |
+        .id = record_id!("sensor", [msg.sensorId])
+        .name = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Zone"
+      load: |
+        .id = record_id!("zone", [msg.zoneId])
+        .label = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Monitors"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->monitors->@zone
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Alerts"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        .alerts_on.id = record_id!("alerts_on", [msg.sensorId, msg.zoneId])
+        .alerts_on.severity = msg.severity
+        + @sensor->@alerts_on->@zone
+
+patterns:
+  - match: |-
+      /
+        z:zone<-alerts_on[WHERE severity = 'critical']<-s:sensor->monitors->z:zone
+        + s->critical_coverage->z
+      / -> z.label as zone, s.name as sensor
+"#,
+        )
+        .unwrap();
+
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        let results = run_pipeline(&config, &variables, &db).await;
+        let _ = std::fs::remove_file(&csv_path);
+
+        // Only Thermostat-A's critical alert on Server Room should match
+        assert_eq!(
+            results.len(),
+            1,
+            "Only the critical-severity alert edge should match"
+        );
+        assert_eq!(results[0]["sensor"], "Thermostat-A");
+        assert_eq!(results[0]["zone"], "Server Room");
+    }
+
+    /// E2E: vertex-only pattern with bare edges — the vertex-only line
+    /// defines alias+filter, and bare edges reference those aliases.
+    #[tokio::test]
+    async fn test_e2e_bare_edge_with_vertex_only_line() {
+        let csv_path = write_temp_csv(
+            "meerkat_e2e_bare_edge.csv",
+            "\
+Entity,Role,sensorId,zoneId,name,is_primary
+Sensor,,1,,Thermostat-A,true
+Sensor,,2,,Thermostat-B,false
+Zone,,,100,Server Room,
+Link,Monitors,1,100,,
+Link,Alerts,1,100,,
+Link,Monitors,2,100,,
+Link,Alerts,2,100,,",
+        );
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Sensor"
+      load: |
+        .id = record_id!("sensor", [msg.sensorId])
+        .name = msg.name
+        .is_primary = msg.is_primary
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Zone"
+      load: |
+        .id = record_id!("zone", [msg.zoneId])
+        .label = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Monitors"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->monitors->@zone
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Alerts"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->alerts_on->@zone
+
+patterns:
+  - match: |-
+      /
+        s:sensor[WHERE is_primary == true]
+        z:zone
+        z<-monitors<-s
+        s->alerts_on->z
+        + s->full_coverage->z
+      / -> z.label as zone, s.name as sensor
+"#,
+        )
+        .unwrap();
+
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        let results = run_pipeline(&config, &variables, &db).await;
+        let _ = std::fs::remove_file(&csv_path);
+
+        // Only Thermostat-A (is_primary) should match via bare-edge + vertex-only syntax
+        assert_eq!(
+            results.len(),
+            1,
+            "Only the primary sensor should match the bare-edge pattern"
+        );
+        assert_eq!(results[0]["sensor"], "Thermostat-A");
+        assert_eq!(results[0]["zone"], "Server Room");
+    }
+
+    /// E2E: standalone vertex-only pattern — no edges, just matching zones
+    /// that are flagged as restricted.
+    #[tokio::test]
+    async fn test_e2e_standalone_vertex_only_pattern() {
+        let csv_path = write_temp_csv(
+            "meerkat_e2e_vertex_only.csv",
+            "\
+Entity,zoneId,label,is_restricted
+Zone,100,Server Room,true
+Zone,200,Lobby,false
+Zone,300,Lab,true",
+        );
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Zone"
+      load: |
+        .id = record_id!("zone", [msg.zoneId])
+        .label = msg.label
+        .is_restricted = msg.is_restricted
+        + @
+
+patterns:
+  - match: |-
+      /
+        z:zone[WHERE is_restricted == true]
+      / -> z.label as label
+"#,
+        )
+        .unwrap();
+
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        let results = run_pipeline(&config, &variables, &db).await;
+        let _ = std::fs::remove_file(&csv_path);
+
+        // Server Room and Lab are restricted; Lobby is not
+        assert_eq!(
+            results.len(),
+            2,
+            "Two zones should match is_restricted filter"
+        );
+        let labels: Vec<&str> = results.iter().filter_map(|r| r["label"].as_str()).collect();
+        assert!(labels.contains(&"Server Room"));
+        assert!(labels.contains(&"Lab"));
+    }
+
+    /// Helper to count records in a SurrealDB table.
+    async fn count_table(db: &Surreal<Any>, table: &str) -> usize {
+        let Ok(mut result) = db.query(format!("SELECT * FROM {table}")).await else {
+            return 0;
+        };
+        let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
+        rows.len()
+    }
+
+    /// Returns the shared YAML config for the pre-loaded DB tests.
+    /// Both tests use the same sensor/zone monitoring pattern so the
+    /// checkpoint key (pattern_hash) is identical across runs.
+    fn preloaded_db_config() -> Config {
+        serde_yaml::from_str(
+            r#"
+sources:
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Sensor"
+      load: |
+        .id = record_id!("sensor", [msg.sensorId])
+        .name = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Zone"
+      load: |
+        .id = record_id!("zone", [msg.zoneId])
+        .label = msg.name
+        + @
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Monitors"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->monitors->@zone
+
+  - type: file
+    path: $data
+    format:
+      filter: msg.Entity == "Link" && msg.Role == "Alerts"
+      load: |
+        .sensor.id = record_id!("sensor", [msg.sensorId])
+        .zone.id = record_id!("zone", [msg.zoneId])
+        + @sensor->alerts_on->@zone
+
+patterns:
+  - match: |-
+      /
+        z:zone<-monitors<-s:sensor->alerts_on->z:zone
+        + s->full_coverage->z
+      / -> z.label as zone, s.name as sensor
+"#,
+        )
+        .unwrap()
+    }
+
+    /// E2E: the database is pre-loaded from a prior pipeline run.
+    /// A second run ingests a CSV that partially overlaps with the
+    /// existing data and adds some new sensors/zones.
+    ///
+    /// - Sensor-1 ↔ Zone-100: already loaded → no new action edge
+    /// - Sensor-3 ↔ Zone-100: brand-new sensor, both edges → 1 new match
+    /// - Sensor-4 → Zone-300: only monitors, no alerts → incomplete, no match
+    ///
+    /// The action table should grow from 2 → 3 (not 4, not 2).
+    #[tokio::test]
+    async fn test_e2e_preloaded_db_new_data_partial_matches() {
+        let csv_run1 = write_temp_csv(
+            "meerkat_e2e_preload_run1.csv",
+            "\
+Entity,Role,sensorId,zoneId,name
+Sensor,,1,,Thermostat-A
+Sensor,,2,,Hygrometer-B
+Zone,,,100,Server Room
+Zone,,,200,Lab
+Link,Monitors,1,100,
+Link,Alerts,1,100,
+Link,Monitors,2,200,
+Link,Alerts,2,200,",
+        );
+
+        let csv_run2 = write_temp_csv(
+            "meerkat_e2e_preload_run2.csv",
+            "\
+Entity,Role,sensorId,zoneId,name
+Sensor,,1,,Thermostat-A
+Sensor,,3,,Barometer-C
+Sensor,,4,,CO2-Probe-D
+Zone,,,100,Server Room
+Zone,,,300,Warehouse
+Link,Monitors,1,100,
+Link,Alerts,1,100,
+Link,Monitors,3,100,
+Link,Alerts,3,100,
+Link,Monitors,4,300,",
+        );
+
+        let config = preloaded_db_config();
+        let db = test_db().await;
+
+        // ── Run 1: initial load ──
+        let vars1 = HashMap::from([("$data".to_string(), csv_run1.clone())]);
+        let results1 = run_pipeline(&config, &vars1, &db).await;
+        let _ = std::fs::remove_file(&csv_run1);
+
+        assert_eq!(
+            results1.len(),
+            2,
+            "Run 1: Sensor-1/Zone-100 and Sensor-2/Zone-200 should match"
+        );
+        assert_eq!(
+            count_table(&db, "full_coverage").await,
+            2,
+            "Run 1: 2 action edges in full_coverage"
+        );
+
+        // ── Run 2: partial overlap + new data ──
+        let vars2 = HashMap::from([("$data".to_string(), csv_run2.clone())]);
+        let results2 = run_pipeline(&config, &vars2, &db).await;
+        let _ = std::fs::remove_file(&csv_run2);
+
+        let count = count_table(&db, "full_coverage").await;
+        assert_eq!(
+            count, 3,
+            "Run 2: 2 old + 1 new (Barometer-C) = 3 action edges, got {count}"
+        );
+
+        // query_results returns ALL action edges (old + new)
+        assert_eq!(
+            results2.len(),
+            3,
+            "Run 2: query_results should return all 3 matches"
+        );
+
+        let sensors: Vec<&str> = results2
+            .iter()
+            .filter_map(|r| r["sensor"].as_str())
+            .collect();
+        assert!(
+            sensors.contains(&"Barometer-C"),
+            "New sensor Barometer-C should appear in results"
+        );
+        assert!(
+            !sensors.contains(&"CO2-Probe-D"),
+            "Incomplete sensor CO2-Probe-D (monitors only) must not appear"
+        );
+    }
+
+    /// E2E: the database is pre-loaded from a prior pipeline run,
+    /// then the exact same CSV is re-ingested. Because every vertex
+    /// and edge already exists with unchanged content, no new pattern
+    /// matches should be created — the action table count must stay
+    /// the same.
+    #[tokio::test]
+    async fn test_e2e_preloaded_db_same_data_no_new_matches() {
+        let csv = write_temp_csv(
+            "meerkat_e2e_same_data.csv",
+            "\
+Entity,Role,sensorId,zoneId,name
+Sensor,,1,,Thermostat-A
+Sensor,,2,,Hygrometer-B
+Zone,,,100,Server Room
+Zone,,,200,Lab
+Link,Monitors,1,100,
+Link,Alerts,1,100,
+Link,Monitors,2,200,
+Link,Alerts,2,200,",
+        );
+
+        let config = preloaded_db_config();
+        let db = test_db().await;
+        let vars = HashMap::from([("$data".to_string(), csv.clone())]);
+
+        // ── Run 1: initial load ──
+        let results1 = run_pipeline(&config, &vars, &db).await;
+
+        let count_after_run1 = count_table(&db, "full_coverage").await;
+        assert_eq!(count_after_run1, 2, "Run 1: 2 matches expected");
+
+        // ── Run 2: exact same CSV ──
+        let results2 = run_pipeline(&config, &vars, &db).await;
+        let _ = std::fs::remove_file(&csv);
+
+        let count_after_run2 = count_table(&db, "full_coverage").await;
+        assert_eq!(
+            count_after_run2, count_after_run1,
+            "Re-ingesting identical data must not create new action edges"
+        );
+        assert_eq!(
+            results2.len(),
+            results1.len(),
+            "query_results should return the same rows on re-ingestion"
+        );
     }
 }
