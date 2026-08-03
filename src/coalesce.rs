@@ -23,11 +23,24 @@ use tracing::debug;
 /// Upper bound on statements per round trip.
 const MAX_BATCH: usize = 256;
 
+/// How a statement's result should be taken. SurrealDB's `Response::take`
+/// is typed, and the two shapes are not interchangeable: `Option<Value>`
+/// errors on a multi-element array, while `Vec<Value>` does not accept a bare
+/// object. Each caller knows which its statement produces.
+#[derive(Clone, Copy)]
+pub(crate) enum Take {
+    /// A single value (e.g. `RETURN { .. }`). Yields `Null` when absent.
+    Single,
+    /// A list (e.g. a traversal). Yields an empty array when absent.
+    Many,
+}
+
 struct Job {
     stmts: Vec<String>,
     /// Index *within this job's own statements* whose result the caller wants.
     want: usize,
-    reply: oneshot::Sender<Vec<serde_json::Value>>,
+    take: Take,
+    reply: oneshot::Sender<serde_json::Value>,
 }
 
 /// Batches concurrently-issued queries into multi-statement round trips.
@@ -58,16 +71,34 @@ impl Coalescer {
     }
 
     /// Run `stmts` as part of a batch and return the result of statement
-    /// `want`, taken as `Vec<serde_json::Value>` to mirror the call site this
-    /// serves. (`Option<Value>` would error on a multi-element array — see the
-    /// harness caveat in the design doc.) An empty vec means "no result",
-    /// which every current caller already treats as a non-match.
-    pub(crate) async fn query(&self, stmts: Vec<String>, want: usize) -> Vec<serde_json::Value> {
+    /// `want`. `Take::Many` yields a JSON array, `Take::Single` a bare value;
+    /// both yield the empty form if the statement failed.
+    pub(crate) async fn query(
+        &self,
+        stmts: Vec<String>,
+        want: usize,
+        take: Take,
+    ) -> serde_json::Value {
+        let empty = || match take {
+            Take::Single => serde_json::Value::Null,
+            Take::Many => serde_json::Value::Array(Vec::new()),
+        };
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Job { stmts, want, reply }).is_err() {
-            return Vec::new();
+        if self
+            .tx
+            .send(Job { stmts, want, take, reply })
+            .is_err()
+        {
+            return empty();
         }
-        rx.await.unwrap_or_default()
+        rx.await.unwrap_or_else(|_| empty())
+    }
+}
+
+fn empty_for(take: Take) -> serde_json::Value {
+    match take {
+        Take::Single => serde_json::Value::Null,
+        Take::Many => serde_json::Value::Array(Vec::new()),
     }
 }
 
@@ -94,7 +125,7 @@ async fn flush(db: &Surreal<Any>, batch: Vec<Job>) {
             debug!("coalesced batch of {} jobs failed: {e}", batch.len());
             // Every caller must be answered, or its future hangs forever.
             for job in batch {
-                let _ = job.reply.send(Vec::new());
+                let _ = job.reply.send(empty_for(job.take));
             }
             return;
         }
@@ -106,11 +137,20 @@ async fn flush(db: &Surreal<Any>, batch: Vec<Job>) {
     for (job, offset) in batch.into_iter().zip(offsets) {
         let idx = offset + job.want;
         let value = if failed.contains_key(&idx) {
-            Vec::new()
+            empty_for(job.take)
         } else {
-            response
-                .take::<Vec<serde_json::Value>>(idx)
-                .unwrap_or_default()
+            match job.take {
+                Take::Single => response
+                    .take::<Option<serde_json::Value>>(idx)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(serde_json::Value::Null),
+                Take::Many => serde_json::Value::Array(
+                    response
+                        .take::<Vec<serde_json::Value>>(idx)
+                        .unwrap_or_default(),
+                ),
+            }
         };
         let _ = job.reply.send(value);
     }

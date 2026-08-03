@@ -1,5 +1,5 @@
 use super::compiler::{PatternCompiler, TriggerContext};
-use crate::coalesce::Coalescer;
+use crate::coalesce::{Coalescer, Take};
 use super::matching::types::Direction;
 use crate::utils::{is_absent_or_null, parse_record_id};
 use std::collections::HashMap;
@@ -47,8 +47,20 @@ impl PatternCompiler {
     /// The `IS NONE` guard preserves the previous behaviour: when the
     /// timestamp could not be determined, no timestamp constraint applies.
     /// Without it, `created_at < NONE` would silently reject every candidate.
+    ///
+    /// The `id` tiebreaker matters: `time::nano()` only has microsecond
+    /// resolution, so edges written in the same microsecond share a
+    /// `created_at`. Under a strict `<` a tied pair is mutually invisible and
+    /// the match is lost entirely. Ordering by `(created_at, id)` is a total
+    /// order, so exactly one edge of any tied set sees all the others — which
+    /// is the same "report once, from the last-written edge" rule the strict
+    /// comparison was implementing.
     fn build_edge_where_clause(edge_filter: &Option<String>, before_time: Option<&str>) -> String {
-        let ts = before_time.map(|t| format!("({t} IS NONE OR created_at < {t})"));
+        let ts = before_time.map(|t| {
+            format!(
+                "({t} IS NONE OR created_at < {t} OR (created_at = {t} AND id < $__tid))"
+            )
+        });
         match (edge_filter.as_deref(), ts) {
             (None, None) => String::new(),
             (Some(f), None) => format!("[WHERE {f}]"),
@@ -61,7 +73,10 @@ impl PatternCompiler {
     /// and return the statement index its result lands at.
     fn with_ts_let(ts_let: Option<&str>, query: String) -> (String, usize) {
         match ts_let {
-            Some(l) => (format!("{l};\n{query}"), 1),
+            Some(l) => {
+                let n = l.split(";\n").count();
+                (format!("{l};\n{query}"), n)
+            }
             None => (query, 0),
         }
     }
@@ -148,7 +163,8 @@ impl PatternCompiler {
             let ts_let: Option<String> = if !skip_edge_staleness && edge_before_state.is_none() {
                 // EdgeTrigger with before_state=None → create
                 Some(format!(
-                    "LET $__t = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at)"
+                    "LET $__t = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at);\n\
+                     LET $__tid = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.id)"
                 ))
             } else {
                 // VertexTrigger or EdgeTrigger with update → no timestamp constraint
@@ -204,7 +220,10 @@ impl PatternCompiler {
                 // Run the action (RELATE) and fetch the output fields together.
                 // When the pattern has no actions this degenerates to the plain
                 // output fetch, so both cases cost exactly one round trip.
-                results.push(self.apply_action_and_fetch_output(db, &alias_ids).await?);
+                results.push(
+                    self.apply_action_and_fetch_output(db, coalescer, &alias_ids)
+                        .await?,
+                );
             }
         }
         Ok(results)
@@ -461,7 +480,10 @@ impl PatternCompiler {
                         Some(c) => {
                             let stmts =
                                 sql.split(";\n").map(str::to_string).collect::<Vec<_>>();
-                            c.query(stmts, idx).await
+                            match c.query(stmts, idx, Take::Many).await {
+                                serde_json::Value::Array(a) => a,
+                                _ => Vec::new(),
+                            }
                         }
                         None => {
                             crate::metrics::record_query();

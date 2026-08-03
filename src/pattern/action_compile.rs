@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::types::RecordId;
+use surrealdb::types::{RecordId, ToSql};
+use crate::coalesce::{Coalescer, Take};
 
 impl PatternCompiler {
     /// Run the pattern's actions and fetch the match output in a **single**
@@ -15,11 +16,16 @@ impl PatternCompiler {
     pub(crate) async fn apply_action_and_fetch_output(
         &self,
         db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
         alias_values: &HashMap<String, RecordId>,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        // Record IDs are rendered into the statement rather than bound. Bound
+        // names like $alias_s are per-call, so they would collide when several
+        // matches share a coalesced batch; inlining is also what the rest of
+        // the matching code already does.
         let alias_map: HashMap<_, _> = alias_values
-            .keys()
-            .map(|a| (a.clone(), format!("$alias_{a}")))
+            .iter()
+            .map(|(a, id)| (a.clone(), id.to_sql()))
             .collect();
 
         let (content_lets, content) = self.compile_content(&alias_map);
@@ -56,12 +62,13 @@ impl PatternCompiler {
         stmts.push(format!("RETURN {return_obj}"));
         let return_idx = stmts.len() - 1;
 
-        crate::metrics::record_query();
-        let mut query = db.query(stmts.join(";\n"));
-        for (alias, id) in alias_values {
-            query = query.bind((format!("alias_{alias}"), id.clone()));
+        if let Some(c) = coalescer {
+            return Ok(c.query(stmts, return_idx, Take::Single).await);
         }
-        let row: Option<serde_json::Value> = query.await?.take(return_idx)?;
+
+        crate::metrics::record_query();
+        let row: Option<serde_json::Value> =
+            db.query(stmts.join(";\n")).await?.take(return_idx)?;
         Ok(row.unwrap_or(serde_json::Value::Null))
     }
 

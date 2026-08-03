@@ -2484,3 +2484,81 @@ async fn test_wildcard_edge_no_re_report() {
     // but the action edge count proves no duplicate was created.
     let _ = results2;
 }
+
+/// `time::nano()` has microsecond resolution, so two edges written within the
+/// same microsecond receive an identical `created_at`. The completing-piece
+/// check uses a strict `<`, so on a tie neither edge sees the other and the
+/// match is lost entirely — not merely reported twice or once, but never.
+///
+/// Write batching made such ties common in practice (observed as ~58% of runs
+/// on a small input printing "No matches found."). This test forces the tie
+/// deterministically by pinning `created_at` to a constant.
+#[tokio::test]
+async fn test_edges_sharing_created_at_still_match() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("test").await.unwrap();
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as actor
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    // Pin both edge tables to the same created_at to force the tie.
+    for table in ["acted_in", "directed"] {
+        db.query(format!(
+            "DEFINE FIELD OVERWRITE created_at ON TABLE {table} \
+             VALUE $before.created_at ?? 1000 READONLY"
+        ))
+        .await
+        .unwrap();
+    }
+
+    db.query("CREATE person:1 SET name = 'Clint Eastwood'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    db.query("RELATE person:1->acted_in->movie:1")
+        .await
+        .unwrap();
+    db.query("RELATE person:1->directed->movie:1")
+        .await
+        .unwrap();
+
+    // Confirm the tie actually exists, so this test cannot silently stop
+    // exercising the case it was written for.
+    let mut r = db
+        .query("RETURN array::distinct((SELECT VALUE created_at FROM acted_in) \
+                .concat(SELECT VALUE created_at FROM directed))")
+        .await
+        .unwrap();
+    let distinct: Vec<serde_json::Value> = r.take(0).unwrap();
+    assert_eq!(distinct.len(), 1, "precondition: both edges share created_at");
+
+    // Simulate the poller draining both touched edges.
+    for (table, _) in [("acted_in", 0), ("directed", 1)] {
+        compiler
+            .check_edge(
+                &db,
+                table,
+                "person:1",
+                "movie:1",
+                TriggerContext::EdgeTrigger { before_state: None },
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        count_results(&db, "acted_and_directed").await,
+        1,
+        "a tie in created_at must still produce exactly one match"
+    );
+}
