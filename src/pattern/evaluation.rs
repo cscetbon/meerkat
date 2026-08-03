@@ -1,6 +1,6 @@
 use super::compiler::{PatternCompiler, TriggerContext};
 use super::matching::types::Direction;
-use crate::utils::parse_record_id;
+use crate::utils::{is_absent_or_null, parse_record_id};
 use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
@@ -13,30 +13,23 @@ impl PatternCompiler {
         &self,
         db: &Surreal<Any>,
         aliases: &HashMap<String, RecordId>,
-    ) -> Result<bool, Box<dyn Error>> {
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         for ep in &self.edge_patterns {
-            // Check v1 filter
-            if let (Some(filter), Some(alias)) = (&ep.v1_filter, ep.v1_alias_info.alias.as_deref())
-            {
-                if let Some(v_id) = aliases.get(alias) {
-                    let v_id_sql = v_id.to_sql();
-                    let query = format!("RETURN {v_id_sql}[WHERE {filter}]");
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    if result.is_none() || result.as_ref().is_some_and(|v| v.is_null()) {
-                        return Ok(false);
-                    }
-                }
-            }
-            // Check v2 filter
-            if let (Some(filter), Some(alias)) = (&ep.v2_filter, ep.v2_alias_info.alias.as_deref())
-            {
-                if let Some(v_id) = aliases.get(alias) {
-                    let v_id_sql = v_id.to_sql();
-                    let query = format!("RETURN {v_id_sql}[WHERE {filter}]");
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    if result.is_none() || result.as_ref().is_some_and(|v| v.is_null()) {
-                        return Ok(false);
-                    }
+            for (filter, alias) in [
+                (&ep.v1_filter, ep.v1_alias_info.alias.as_deref()),
+                (&ep.v2_filter, ep.v2_alias_info.alias.as_deref()),
+            ] {
+                let (Some(filter), Some(alias)) = (filter, alias) else {
+                    continue;
+                };
+                let Some(v_id) = aliases.get(alias) else {
+                    continue;
+                };
+                let v_id_sql = v_id.to_sql();
+                let query = format!("RETURN {v_id_sql}[WHERE {filter}]");
+                let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
+                if is_absent_or_null(&result) {
+                    return Ok(false);
                 }
             }
         }
@@ -66,7 +59,7 @@ impl PatternCompiler {
         in_id: &str,
         out_id: &str,
         trigger: TriggerContext,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
         let action_query = if self.actions.is_empty() {
             None
         } else {
@@ -84,7 +77,7 @@ impl PatternCompiler {
             // Extract before_state and determine if we skip the edge staleness check
             let (skip_edge_staleness, edge_before_state) = match &trigger {
                 TriggerContext::EdgeTrigger { before_state } => (false, before_state.clone()),
-                TriggerContext::VertexTrigger { .. } => (true, None),
+                TriggerContext::VertexTrigger => (true, None),
             };
 
             // --- Staleness check for edge updates (skipped for VertexTrigger) ---
@@ -201,7 +194,7 @@ impl PatternCompiler {
         db: &Surreal<Any>,
         vertex_id: &str,
         before_state: Option<serde_json::Value>,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
         // Parse vertex table from vertex_id (e.g., "person:1" → "person")
         let table = vertex_id
             .split_once(':')
@@ -243,7 +236,7 @@ impl PatternCompiler {
             if let Some(ref filter) = vp.filter {
                 let query = format!("RETURN {vertex_id}[WHERE {filter}]");
                 let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                if result.is_none() || result.as_ref().is_some_and(|v| v.is_null()) {
+                if is_absent_or_null(&result) {
                     debug!("check_vertex: vertex-only pattern {vertex_id} does not pass filter");
                     continue;
                 }
@@ -332,12 +325,10 @@ impl PatternCompiler {
                     continue;
                 };
 
-                let trigger = TriggerContext::VertexTrigger {
-                    vertex_id: vertex_id.to_string(),
-                    before_state: before_state.clone(),
-                };
-
-                match self.check_edge(db, edge, in_id, out_id, trigger).await {
+                match self
+                    .check_edge(db, edge, in_id, out_id, TriggerContext::VertexTrigger)
+                    .await
+                {
                     Ok(matches) => results.extend(matches),
                     Err(e) => {
                         debug!("check_vertex: check_edge failed for {edge} {in_id}->{out_id}: {e}");
@@ -363,7 +354,7 @@ impl PatternCompiler {
         before_time: Option<i64>,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error>>>
+            dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error + Send + Sync>>>
                 + Send
                 + 'a,
         >,
@@ -372,33 +363,12 @@ impl PatternCompiler {
             if remaining.is_empty() {
                 // --- Vertex filter checks (Rule 3) ---
                 // Check all vertex filters against current state before reporting a match.
-                for ep in &self.edge_patterns {
-                    // Check v1 filter
-                    if let (Some(filter), Some(alias)) =
-                        (&ep.v1_filter, ep.v1_alias_info.alias.as_deref())
-                    {
-                        if let Some(v_id) = aliases.get(alias) {
-                            let query = format!("RETURN {v_id}[WHERE {filter}]");
-                            let result: Option<serde_json::Value> =
-                                db.query(&query).await?.take(0)?;
-                            if result.is_none() || result.as_ref().is_some_and(|v| v.is_null()) {
-                                return Ok(vec![]);
-                            }
-                        }
-                    }
-                    // Check v2 filter
-                    if let (Some(filter), Some(alias)) =
-                        (&ep.v2_filter, ep.v2_alias_info.alias.as_deref())
-                    {
-                        if let Some(v_id) = aliases.get(alias) {
-                            let query = format!("RETURN {v_id}[WHERE {filter}]");
-                            let result: Option<serde_json::Value> =
-                                db.query(&query).await?.take(0)?;
-                            if result.is_none() || result.as_ref().is_some_and(|v| v.is_null()) {
-                                return Ok(vec![]);
-                            }
-                        }
-                    }
+                let alias_ids: HashMap<String, RecordId> = aliases
+                    .iter()
+                    .map(|(a, s)| (a.clone(), parse_record_id(s)))
+                    .collect();
+                if !self.check_vertex_filters(db, &alias_ids).await? {
+                    return Ok(vec![]);
                 }
                 return Ok(vec![aliases]);
             }

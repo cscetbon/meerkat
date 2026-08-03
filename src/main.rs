@@ -1,7 +1,7 @@
 use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
-use crate::utils::get_node_id;
+use crate::utils::{get_node_id, is_absent_or_null};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use pattern::compiler::{PatternCompiler, TriggerContext};
@@ -162,7 +162,7 @@ async fn upsert_vertex(
     {
         Ok(mut response) => {
             let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
-            let before_state = if before.is_none() || before.as_ref().is_some_and(|v| v.is_null()) {
+            let before_state = if is_absent_or_null(&before) {
                 None
             } else {
                 before
@@ -205,12 +205,11 @@ async fn process_graph(
             Ok(mut response) => {
                 // Capture before_state: None = new edge, Some(old) = updated edge
                 let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
-                let before_state =
-                    if before.is_none() || before.as_ref().is_some_and(|v| v.is_null()) {
-                        None
-                    } else {
-                        before
-                    };
+                let before_state = if is_absent_or_null(&before) {
+                    None
+                } else {
+                    before
+                };
                 let table = id.split_once(':').map(|(t, _)| t).unwrap_or("").to_string();
                 let (in_id, out_id) = if direction == "<-" {
                     (to.clone(), from.clone())
@@ -257,6 +256,56 @@ fn print_match(mp: &MultiProgress, line: &str) {
     });
 }
 
+/// Drain `touched_edges` and `touched_vertices`, running every (entry, compiler)
+/// check concurrently — these are independent DB round trips — and print any
+/// resulting matches in order.
+async fn drain_and_match(
+    db: &Surreal<Any>,
+    compilers: &[PatternCompiler],
+    touched_edges: &TouchedEdgeMap,
+    touched_vertices: &TouchedVertexMap,
+    mp: &MultiProgress,
+    show_time: bool,
+    printed: &Mutex<HashSet<String>>,
+) {
+    let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
+    let edge_outcomes = futures::future::join_all(edge_entries.iter().flat_map(
+        |((table, in_id, out_id), before_state)| {
+            let trigger = TriggerContext::EdgeTrigger {
+                before_state: before_state.clone(),
+            };
+            compilers
+                .iter()
+                .map(move |c| c.check_edge(db, table, in_id, out_id, trigger.clone()))
+        },
+    ))
+    .await;
+    for matches in edge_outcomes.into_iter().flatten() {
+        for row in &matches {
+            let line = format_line(row, show_time);
+            print_match(mp, &line);
+            printed.lock().unwrap().insert(line);
+        }
+    }
+
+    let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
+    let vertex_outcomes = futures::future::join_all(vertex_entries.iter().flat_map(
+        |(vertex_id, before_state)| {
+            compilers
+                .iter()
+                .map(move |c| c.check_vertex(db, vertex_id, before_state.clone()))
+        },
+    ))
+    .await;
+    for matches in vertex_outcomes.into_iter().flatten() {
+        for row in &matches {
+            let line = format_line(row, show_time);
+            print_match(mp, &line);
+            printed.lock().unwrap().insert(line);
+        }
+    }
+}
+
 /// Unified poller: drains `touched_edges` and `touched_vertices` written during
 /// ingestion and runs per-edge / per-vertex pattern matching.
 async fn run_poller(
@@ -274,39 +323,16 @@ async fn run_poller(
         ticker.tick().await;
         let should_stop = stop.load(Ordering::Relaxed);
 
-        // Drain touched_edges — edge create/update triggers
-        let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
-        for ((table, in_id, out_id), before_state) in edge_entries {
-            let trigger = TriggerContext::EdgeTrigger {
-                before_state: before_state.clone(),
-            };
-            for c in compilers.iter() {
-                if let Ok(matches) = c
-                    .check_edge(&db, &table, &in_id, &out_id, trigger.clone())
-                    .await
-                {
-                    for row in &matches {
-                        let line = format_line(row, show_time);
-                        print_match(&mp, &line);
-                        printed.lock().unwrap().insert(line);
-                    }
-                }
-            }
-        }
-
-        // Drain touched_vertices — vertex create/update triggers
-        let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
-        for (vertex_id, before_state) in vertex_entries {
-            for c in compilers.iter() {
-                if let Ok(matches) = c.check_vertex(&db, &vertex_id, before_state.clone()).await {
-                    for row in &matches {
-                        let line = format_line(row, show_time);
-                        print_match(&mp, &line);
-                        printed.lock().unwrap().insert(line);
-                    }
-                }
-            }
-        }
+        drain_and_match(
+            &db,
+            &compilers,
+            &touched_edges,
+            &touched_vertices,
+            &mp,
+            show_time,
+            &printed,
+        )
+        .await;
 
         if should_stop {
             break;
@@ -448,36 +474,16 @@ async fn run_pipeline(
     // Drain any touched edges/vertices the poller didn't process on its
     // final tick (race: ingestion may finish between the last drain and
     // the should_stop check).
-    let remaining_edges: Vec<_> = touched_edges.lock().unwrap().drain().collect();
-    for ((table, in_id, out_id), before_state) in remaining_edges {
-        let trigger = TriggerContext::EdgeTrigger {
-            before_state: before_state.clone(),
-        };
-        for c in compilers.iter() {
-            if let Ok(matches) = c
-                .check_edge(db, &table, &in_id, &out_id, trigger.clone())
-                .await
-            {
-                for row in &matches {
-                    let line = format_line(row, show_time);
-                    print_match(&m, &line);
-                    printed.lock().unwrap().insert(line);
-                }
-            }
-        }
-    }
-    let remaining_vertices: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
-    for (vertex_id, before_state) in remaining_vertices {
-        for c in compilers.iter() {
-            if let Ok(matches) = c.check_vertex(db, &vertex_id, before_state.clone()).await {
-                for row in &matches {
-                    let line = format_line(row, show_time);
-                    print_match(&m, &line);
-                    printed.lock().unwrap().insert(line);
-                }
-            }
-        }
-    }
+    drain_and_match(
+        db,
+        &compilers,
+        &touched_edges,
+        &touched_vertices,
+        &m,
+        show_time,
+        &printed,
+    )
+    .await;
 
     // Advance checkpoint past all processed edges so catch_up only
     // scans the (near-empty) delta instead of every edge in the DB.

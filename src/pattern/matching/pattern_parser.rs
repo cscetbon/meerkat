@@ -12,7 +12,7 @@ impl PatternMatcher {
             .map(|m| std::str::from_utf8(m.as_bytes()).unwrap().to_string())
     }
 
-    pub(crate) fn parse_patterns(pattern_strs: &[String]) -> Result<Vec<Pattern>, Box<dyn Error>> {
+    pub(crate) fn parse_patterns(pattern_strs: &[String]) -> Result<Vec<Pattern>, Box<dyn Error + Send + Sync>> {
         let mut patterns = Vec::new();
         let edge_pattern_regex = Regex::new(
             r#"(?x)
@@ -95,7 +95,7 @@ impl PatternMatcher {
 
     pub(crate) fn parse_vertex_patterns(
         pattern_strs: &[String],
-    ) -> Result<Vec<VertexPattern>, Box<dyn Error>> {
+    ) -> Result<Vec<VertexPattern>, Box<dyn Error + Send + Sync>> {
         let mut patterns = Vec::new();
         let vertex_pattern_regex =
             Regex::new(r#"(?P<alias>\w+):(?P<table>\w+)(?:\[WHERE\s+(?P<filter>[^\]]+)\])?"#)?;
@@ -118,7 +118,7 @@ impl PatternMatcher {
 
     pub(crate) fn parse_actions(
         action_strs: &[String],
-    ) -> Result<Vec<ActionPattern>, Box<dyn Error>> {
+    ) -> Result<Vec<ActionPattern>, Box<dyn Error + Send + Sync>> {
         let mut actions = Vec::new();
         let action_regex = Regex::new(
             r#"(?x)
@@ -144,7 +144,7 @@ impl PatternMatcher {
 
     pub(crate) fn parse_outputs(
         output_strs: &[String],
-    ) -> Result<Vec<OutputMapping>, Box<dyn Error>> {
+    ) -> Result<Vec<OutputMapping>, Box<dyn Error + Send + Sync>> {
         if output_strs.len() > 1 {
             return Err(Box::new(PatternMatcherError::ParseError(
                 "Only one output line is allowed".to_string(),

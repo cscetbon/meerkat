@@ -44,8 +44,6 @@ pub struct VertexPattern {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub enum Pattern {
     Edge(EdgePattern),
-    Vertex(VertexPattern),
 }

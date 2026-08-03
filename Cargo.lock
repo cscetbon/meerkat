@@ -2977,6 +2977,7 @@ dependencies = [
  "clap",
  "csv-async",
  "dirs",
+ "futures",
  "indicatif",
  "itertools 0.14.0",
  "pcre2",

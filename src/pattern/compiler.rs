@@ -23,12 +23,7 @@ pub enum TriggerContext {
 
     /// A vertex change caused re-evaluation of its connected edges.
     /// The edge-level staleness check is skipped entirely.
-    VertexTrigger {
-        #[allow(dead_code)]
-        vertex_id: String,
-        #[allow(dead_code)]
-        before_state: Option<serde_json::Value>,
-    },
+    VertexTrigger,
 }
 
 pub struct PatternCompiler {
@@ -42,7 +37,7 @@ pub struct PatternCompiler {
 }
 
 impl PatternCompiler {
-    pub fn new(input: &str) -> Result<Self, Box<dyn Error>> {
+    pub fn new(input: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
 
         // Separate vertex-only lines (no arrows) from edge lines
@@ -69,10 +64,7 @@ impl PatternCompiler {
         let outputs = PatternMatcher::parse_outputs(&output_strs)?;
         let mut edge_patterns: Vec<EdgePattern> = patterns
             .into_iter()
-            .filter_map(|p| match p {
-                Pattern::Edge(ep) => Some(ep),
-                _ => None,
-            })
+            .map(|Pattern::Edge(ep)| ep)
             .collect();
 
         // Normalization: merge vertex-only definitions into edge patterns
@@ -200,11 +192,14 @@ impl PatternCompiler {
         tables
     }
 
-    pub async fn execute(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error>> {
-        for stmt in self.compile() {
-            debug!("Executing: {stmt}");
-            db.query(stmt.as_str()).await?;
+    pub async fn execute(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let stmts = self.compile();
+        if stmts.is_empty() {
+            return Ok(());
         }
+        let batch = stmts.join(";\n");
+        debug!("Executing: {batch}");
+        db.query(batch).await?;
         Ok(())
     }
 }

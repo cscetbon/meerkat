@@ -10,7 +10,7 @@ impl PatternCompiler {
     pub(crate) async fn collect_edge_rows(
         &self,
         db: &Surreal<Any>,
-    ) -> Result<Vec<Vec<(RecordId, RecordId)>>, Box<dyn Error>> {
+    ) -> Result<Vec<Vec<(RecordId, RecordId)>>, Box<dyn Error + Send + Sync>> {
         #[derive(SurrealValue)]
         struct EdgeRow {
             #[surreal(rename = "in")]
@@ -40,7 +40,7 @@ impl PatternCompiler {
         &self,
         db: &Surreal<Any>,
         alias_values: &HashMap<String, RecordId>,
-    ) -> Result<serde_json::Value, Box<dyn Error>> {
+    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
         let alias_map: HashMap<_, _> = alias_values
             .keys()
             .map(|a| (a.clone(), format!("$alias_{a}")))

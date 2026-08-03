@@ -92,6 +92,21 @@ fn json_to_key(v: &serde_json::Value) -> RecordIdKey {
     }
 }
 
+/// Extract a row's "id" field as a record-id string, handling both plain
+/// string ids and SurrealDB's non-string id representations.
+pub fn row_id_string(row: &serde_json::Value) -> Option<String> {
+    row.get("id").map(|id_val| match id_val.as_str() {
+        Some(s) => s.to_string(),
+        None => id_val.to_string(),
+    })
+}
+
+/// True when a query result is absent or holds SurrealDB NULL/NONE —
+/// the standard "did the filtered RETURN keep this row?" check.
+pub fn is_absent_or_null(v: &Option<serde_json::Value>) -> bool {
+    v.is_none() || v.as_ref().is_some_and(|v| v.is_null())
+}
+
 pub fn get_node_id(node: &serde_json::Value, field: &str) -> RecordId {
     let node_id = node.get(field).expect("field not found in node");
     let node_id_map = node_id
