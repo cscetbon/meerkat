@@ -129,17 +129,6 @@ pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
     }
 }
 
-async fn process_graph(
-    graph_data: &serde_json::Value,
-    db: &Surreal<Any>,
-    touched_edges: &TouchedEdgeMap,
-    touched_vertices: &TouchedVertexMap,
-) {
-    let mut seq = 0u64;
-    let stmts = writer::build_statements(graph_data, &mut seq);
-    writer::flush(db, stmts, touched_edges, touched_vertices).await;
-}
-
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     let p = variables
         .get(path)
@@ -349,17 +338,24 @@ async fn run_pipeline(
                 }
 
                 let mut rx = rx;
+                let mut batcher = writer::Batcher::new(
+                    db.clone(),
+                    touched_edges.clone(),
+                    touched_vertices.clone(),
+                );
                 while let Ok(msg) = rx.recv().await {
                     match program.resolve(serde_json::json!({ "msg": msg })) {
                         Ok(resolved) => {
                             if let Some(graph_data) = resolved.get("_meerkat_") {
-                                process_graph(graph_data, &db, &touched_edges, &touched_vertices)
-                                    .await;
+                                let stmts =
+                                    writer::build_statements(graph_data, batcher.seq_handle());
+                                batcher.push(stmts).await;
                             }
                         }
                         Err(err) => error!("{err}"),
                     }
                 }
+                batcher.finish().await;
             }));
         }
     }

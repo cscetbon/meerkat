@@ -151,6 +151,64 @@ pub(crate) async fn flush(
     }
 }
 
+/// Statements buffered before a flush. Sized so a batch stays well under
+/// SurrealDB's query-size limits while amortizing round-trip cost.
+const BATCH_SIZE: usize = 256;
+
+/// Accumulates statements across records and flushes them in batches.
+pub(crate) struct Batcher {
+    db: Surreal<Any>,
+    touched_edges: TouchedEdgeMap,
+    touched_vertices: TouchedVertexMap,
+    buffer: Vec<Stmt>,
+    seq: u64,
+}
+
+impl Batcher {
+    pub(crate) fn new(
+        db: Surreal<Any>,
+        touched_edges: TouchedEdgeMap,
+        touched_vertices: TouchedVertexMap,
+    ) -> Self {
+        Self {
+            db,
+            touched_edges,
+            touched_vertices,
+            buffer: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    /// Bind-name counter, shared so names stay unique within a batch.
+    pub(crate) fn seq_handle(&mut self) -> &mut u64 {
+        &mut self.seq
+    }
+
+    pub(crate) async fn push(&mut self, stmts: Vec<Stmt>) {
+        self.buffer.extend(stmts);
+        if self.buffer.len() >= BATCH_SIZE {
+            self.flush_now().await;
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        self.flush_now().await;
+    }
+
+    async fn flush_now(&mut self) {
+        let batch = std::mem::take(&mut self.buffer);
+        // Bind names only need to be unique within a batch.
+        self.seq = 0;
+        flush(
+            &self.db,
+            batch,
+            &self.touched_edges,
+            &self.touched_vertices,
+        )
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +252,28 @@ mod tests {
         assert!(stmts[0].sql.contains("$c0"), "expected bind placeholder");
         assert_eq!(stmts[0].binds.len(), 1);
         assert_eq!(stmts[0].binds[0].0, "c0");
+    }
+
+    #[tokio::test]
+    async fn batcher_flushes_at_threshold_and_on_finish() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("t").use_db("t").await.unwrap();
+        let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
+        let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let mut b = Batcher::new(db.clone(), te.clone(), tv.clone());
+        // 300 vertex statements > BATCH_SIZE (256) → one automatic flush.
+        for i in 0..300 {
+            let gd = serde_json::json!({
+                "vertices": [ { "id": { "person": i }, "content": { "n": i } } ],
+                "edges": []
+            });
+            let stmts = build_statements(&gd, b.seq_handle());
+            b.push(stmts).await;
+        }
+        assert_eq!(tv.lock().unwrap().len(), 256, "threshold flush wrote 256");
+        b.finish().await;
+        assert_eq!(tv.lock().unwrap().len(), 300, "finish flushed the tail");
     }
 
     #[test]
