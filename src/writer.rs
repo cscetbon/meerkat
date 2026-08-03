@@ -7,10 +7,20 @@
 use crate::utils::{get_node_id, is_absent_or_null};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::ToSql;
+use tokio_retry::RetryIf;
+use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tracing::error;
+
+/// Errors that will fail identically on every attempt — retrying only burns
+/// the backoff budget. Malformed SurrealQL and validation failures are ours,
+/// not the server's.
+fn is_permanent(e: &surrealdb::Error) -> bool {
+    e.is_query() || e.is_validation() || e.is_not_allowed()
+}
 
 /// Map of touched edge connections `(table, in_id, out_id)` to their `before_state`
 /// captured at write time. `None` = genuinely new edge; `Some(old)` = updated edge.
@@ -107,15 +117,27 @@ pub(crate) async fn flush(
         .collect::<Vec<_>>()
         .join(";\n");
 
-    crate::metrics::record_write();
-    let mut query = db.query(sql);
-    for stmt in &stmts {
-        for (name, value) in &stmt.binds {
-            query = query.bind((name.clone(), value.clone()));
-        }
-    }
+    let strategy = ExponentialBackoff::from_millis(500)
+        .max_delay(Duration::from_secs(64))
+        .map(jitter)
+        .take(10);
 
-    let mut response = match query.await {
+    let attempt = || async {
+        crate::metrics::record_write();
+        let mut query = db.query(sql.clone());
+        for stmt in &stmts {
+            for (name, value) in &stmt.binds {
+                query = query.bind((name.clone(), value.clone()));
+            }
+        }
+        query.await
+    };
+
+    let mut response = match RetryIf::spawn(strategy, attempt, |e: &surrealdb::Error| {
+        !is_permanent(e)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(err) => {
             error!("Batch write failed ({} statements): {err}", stmts.len());
@@ -123,7 +145,21 @@ pub(crate) async fn flush(
         }
     };
 
+    // SurrealDB reports per-statement failures inside an otherwise-Ok response.
+    // Without this, a failed write would be recorded as a successful one with
+    // before_state = None, and the matcher would treat it as a new entity.
+    let failed = response.take_errors();
+    if !failed.is_empty() {
+        for (idx, err) in &failed {
+            let sql = stmts.get(*idx).map(|s| s.sql.as_str()).unwrap_or("?");
+            error!("Statement {idx} failed: {err} — {sql}");
+        }
+    }
+
     for (idx, stmt) in stmts.iter().enumerate() {
+        if failed.contains_key(&idx) {
+            continue;
+        }
         let before: Option<serde_json::Value> = response.take(idx).unwrap_or(None);
         let before_state = if is_absent_or_null(&before) {
             None
@@ -252,6 +288,78 @@ mod tests {
         assert!(stmts[0].sql.contains("$c0"), "expected bind placeholder");
         assert_eq!(stmts[0].binds.len(), 1);
         assert_eq!(stmts[0].binds[0].0, "c0");
+    }
+
+    #[tokio::test]
+    async fn flush_reports_error_after_exhausting_retries() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("t").use_db("t").await.unwrap();
+        let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
+        let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // Genuinely unparseable: SurrealDB rejects the whole batch at await
+        // with a validation error, which retrying cannot fix.
+        // (Note: "THIS IS NOT SURREALQL" is *valid* — it parses as an
+        // `IS NOT` comparison yielding false. Picking a real syntax error
+        // matters here.)
+        let stmts = vec![Stmt {
+            sql: "SELECT FROM WHERE".to_string(),
+            binds: vec![],
+            kind: StmtKind::Vertex {
+                id: "person:1".to_string(),
+            },
+        }];
+        let start = std::time::Instant::now();
+        flush(&db, stmts, &te, &tv).await;
+        assert!(
+            tv.lock().unwrap().is_empty(),
+            "failed batch records nothing"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "permanent query errors must not be retried with full backoff"
+        );
+    }
+
+    /// A statement can fail *inside* an otherwise-Ok response. Such a
+    /// statement must not be recorded as a successful write — doing so would
+    /// hand the matcher a before_state of None, i.e. "this is a new entity",
+    /// for a row that was never written.
+    #[tokio::test]
+    async fn per_statement_failure_is_not_recorded_as_a_write() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("t").use_db("t").await.unwrap();
+        let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
+        let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let stmts = vec![
+            // Parses fine, but the bind is never supplied → fails at execution.
+            Stmt {
+                sql: "UPSERT person:1 MERGE $nonexistent RETURN BEFORE".to_string(),
+                binds: vec![],
+                kind: StmtKind::Vertex {
+                    id: "person:1".to_string(),
+                },
+            },
+            Stmt {
+                sql: "UPSERT person:2 MERGE $c0 RETURN BEFORE".to_string(),
+                binds: vec![("c0".to_string(), serde_json::json!({ "n": 1 }))],
+                kind: StmtKind::Vertex {
+                    id: "person:2".to_string(),
+                },
+            },
+        ];
+        flush(&db, stmts, &te, &tv).await;
+
+        let touched = tv.lock().unwrap();
+        assert!(
+            !touched.contains_key("person:1"),
+            "the failed statement must not be recorded"
+        );
+        assert!(
+            touched.contains_key("person:2"),
+            "the successful statement in the same batch must still be recorded"
+        );
     }
 
     #[tokio::test]
