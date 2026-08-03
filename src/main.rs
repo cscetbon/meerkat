@@ -157,7 +157,7 @@ async fn upsert_vertex(
     let content_str = serde_json::to_string(&content).unwrap_or_default();
     match Retry::spawn(strategy, || {
         let query_str = format!("UPSERT {id_sql} MERGE {content_str} RETURN BEFORE");
-        crate::metrics::record_query();
+        crate::metrics::record_write();
         async { db.query(query_str).await }
     })
     .await
@@ -200,7 +200,7 @@ async fn process_graph(
             m.remove("id");
         }
         let relation = format!("{from}{direction}{id}{direction}{to}");
-        crate::metrics::record_query();
+        crate::metrics::record_write();
         match db
             .query(format!("RELATE {relation} CONTENT {content} RETURN BEFORE"))
             .await
@@ -970,6 +970,68 @@ patterns:
         let labels: Vec<&str> = results.iter().filter_map(|r| r["label"].as_str()).collect();
         assert!(labels.contains(&"Server Room"));
         assert!(labels.contains(&"Lab"));
+    }
+
+    /// Deterministic backfill benchmark. Not run by default.
+    ///
+    /// Run with:
+    ///   cargo test --release bench_backfill -- --ignored --nocapture
+    ///
+    /// Env overrides:
+    ///   MEERKAT_BENCH_ROWS=50000     synthetic row count (default 20000)
+    ///   MEERKAT_BENCH_CSV=/path.csv  use a real CSV instead of the synthetic one
+    #[tokio::test]
+    #[ignore]
+    async fn bench_backfill() {
+        let rows: usize = std::env::var("MEERKAT_BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+
+        let (csv_path, generated) = match std::env::var("MEERKAT_BENCH_CSV") {
+            Ok(p) => (p, false),
+            Err(_) => (
+                write_temp_csv("meerkat_bench.csv", &synthetic_csv(rows)),
+                true,
+            ),
+        };
+
+        let config = preloaded_db_config();
+        let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
+        let db = test_db().await;
+
+        metrics::reset();
+        let start = std::time::Instant::now();
+        let results = run_pipeline(&config, &variables, &db).await;
+        let wall_ms = start.elapsed().as_millis();
+        let round_trips = metrics::query_count();
+        let writes = metrics::write_count();
+        let match_rt = round_trips - writes;
+
+        if generated {
+            let _ = std::fs::remove_file(&csv_path);
+        }
+
+        println!(
+            "BENCH round_trips={round_trips} writes={writes} matches_rt={match_rt} \
+wall_ms={wall_ms} rows={rows} matches={}",
+            results.len()
+        );
+    }
+
+    /// Build a synthetic sensor/zone CSV matching `preloaded_db_config()`.
+    /// Each group of 4 rows defines one sensor, one zone, and the two edges
+    /// that complete the pattern, so match count scales linearly with `rows`.
+    fn synthetic_csv(rows: usize) -> String {
+        let mut s = String::from("Entity,Role,sensorId,zoneId,name\n");
+        let groups = rows / 4;
+        for i in 0..groups {
+            s.push_str(&format!("Sensor,,{i},,Sensor-{i}\n"));
+            s.push_str(&format!("Zone,,,{i},Zone-{i}\n"));
+            s.push_str(&format!("Link,Monitors,{i},{i},\n"));
+            s.push_str(&format!("Link,Alerts,{i},{i},\n"));
+        }
+        s
     }
 
     /// Helper to count records in a SurrealDB table.
