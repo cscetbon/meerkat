@@ -1,16 +1,68 @@
 use super::compiler::PatternCompiler;
 use std::collections::HashMap;
+use std::error::Error;
+use surrealdb::Surreal;
+use surrealdb::engine::any::Any;
+use surrealdb::types::RecordId;
 
 impl PatternCompiler {
-    pub(crate) fn compile_action_query(&self) -> String {
-        let alias_map: HashMap<_, _> = self
-            .edge_patterns
-            .iter()
-            .flat_map(|ep| [&ep.v1_alias_info.alias, &ep.v2_alias_info.alias])
-            .flatten()
+    /// Run the pattern's actions and fetch the match output in a **single**
+    /// round trip.
+    ///
+    /// Previously these were two queries per match, and both independently
+    /// emitted the same `LET $data_<alias> = (SELECT ... )` prelude. Combining
+    /// them halves the round trips and evaluates that prelude once.
+    pub(crate) async fn apply_action_and_fetch_output(
+        &self,
+        db: &Surreal<Any>,
+        alias_values: &HashMap<String, RecordId>,
+    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+        let alias_map: HashMap<_, _> = alias_values
+            .keys()
             .map(|a| (a.clone(), format!("$alias_{a}")))
             .collect();
-        self.compile_action(&alias_map)
+
+        let (content_lets, content) = self.compile_content(&alias_map);
+
+        let mut stmts = content_lets;
+        for action in &self.actions {
+            let from_val = alias_map
+                .get(&action.from_alias)
+                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
+            let to_val = alias_map
+                .get(&action.to_alias)
+                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
+            stmts.push(format!(
+                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
+                edge = action.edge,
+            ));
+        }
+
+        let return_obj = if content.is_empty() {
+            format!(
+                "{{ {} }}",
+                alias_map
+                    .iter()
+                    .map(|(a, v)| format!("{a}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            content
+                .strip_prefix(" CONTENT ")
+                .unwrap_or("{}")
+                .to_string()
+        };
+        stmts.push(format!("RETURN {return_obj}"));
+        let return_idx = stmts.len() - 1;
+
+        crate::metrics::record_query();
+        let mut query = db.query(stmts.join(";\n"));
+        for (alias, id) in alias_values {
+            query = query.bind((format!("alias_{alias}"), id.clone()));
+        }
+        let row: Option<serde_json::Value> = query.await?.take(return_idx)?;
+        Ok(row.unwrap_or(serde_json::Value::Null))
     }
 
     pub fn action_tables(&self) -> Vec<String> {
@@ -88,23 +140,5 @@ impl PatternCompiler {
             let_lines,
             format!(" CONTENT {{ {} }}", content_fields.join(", ")),
         )
-    }
-
-    fn compile_action(&self, alias_map: &HashMap<String, String>) -> String {
-        let (content_lets, content) = self.compile_content(alias_map);
-        let mut lines = content_lets;
-        for action in &self.actions {
-            let from_val = alias_map
-                .get(&action.from_alias)
-                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.from_alias));
-            let to_val = alias_map
-                .get(&action.to_alias)
-                .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
-            lines.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
-                edge = action.edge,
-            ));
-        }
-        lines.join(";\n        ")
     }
 }

@@ -61,11 +61,6 @@ impl PatternCompiler {
         out_id: &str,
         trigger: TriggerContext,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
-        let action_query = if self.actions.is_empty() {
-            None
-        } else {
-            Some(self.compile_action_query())
-        };
         let mut results = Vec::new();
 
         for (trigger_idx, ep) in self.edge_patterns.iter().enumerate() {
@@ -173,18 +168,10 @@ impl PatternCompiler {
                     .map(|(a, s)| (a.clone(), parse_record_id(s)))
                     .collect();
 
-                // Execute the action (RELATE) if the pattern has actions
-                if let Some(ref aq) = action_query {
-                    crate::metrics::record_query();
-                    let mut query = db.query(aq);
-                    for (alias, id) in &alias_ids {
-                        query = query.bind((format!("alias_{alias}"), id.clone()));
-                    }
-                    query.await?;
-                }
-
-                // Fetch the output fields for display
-                results.push(self.fetch_match_output(db, &alias_ids).await?);
+                // Run the action (RELATE) and fetch the output fields together.
+                // When the pattern has no actions this degenerates to the plain
+                // output fetch, so both cases cost exactly one round trip.
+                results.push(self.apply_action_and_fetch_output(db, &alias_ids).await?);
             }
         }
         Ok(results)
