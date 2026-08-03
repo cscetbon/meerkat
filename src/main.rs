@@ -25,6 +25,7 @@ mod cli;
 mod database;
 mod graph;
 mod ingest;
+mod metrics;
 mod pattern;
 mod prelude;
 mod utils;
@@ -156,6 +157,7 @@ async fn upsert_vertex(
     let content_str = serde_json::to_string(&content).unwrap_or_default();
     match Retry::spawn(strategy, || {
         let query_str = format!("UPSERT {id_sql} MERGE {content_str} RETURN BEFORE");
+        crate::metrics::record_query();
         async { db.query(query_str).await }
     })
     .await
@@ -198,6 +200,7 @@ async fn process_graph(
             m.remove("id");
         }
         let relation = format!("{from}{direction}{id}{direction}{to}");
+        crate::metrics::record_query();
         match db
             .query(format!("RELATE {relation} CONTENT {content} RETURN BEFORE"))
             .await

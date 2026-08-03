@@ -199,6 +199,7 @@ impl PatternCompiler {
         }
         let batch = stmts.join(";\n");
         debug!("Executing: {batch}");
+        crate::metrics::record_query();
         db.query(batch).await?;
         Ok(())
     }

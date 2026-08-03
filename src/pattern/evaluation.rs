@@ -27,6 +27,7 @@ impl PatternCompiler {
                 };
                 let v_id_sql = v_id.to_sql();
                 let query = format!("RETURN {v_id_sql}[WHERE {filter}]");
+                crate::metrics::record_query();
                 let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
                 if is_absent_or_null(&result) {
                     return Ok(false);
@@ -95,6 +96,7 @@ impl PatternCompiler {
                     let old_json = serde_json::to_string(old)?;
                     let query =
                         format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
+                    crate::metrics::record_query();
                     let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
                     let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
                     if old_passed {
@@ -115,6 +117,7 @@ impl PatternCompiler {
                 let ts_query = format!(
                     "RETURN array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at)"
                 );
+                crate::metrics::record_query();
                 let ts_result: Option<serde_json::Value> = db.query(&ts_query).await?.take(0)?;
                 let ts = ts_result.and_then(|v| v.as_i64());
                 debug!("check_edge: trigger edge {edge_table} {in_id}->{out_id} created_at={ts:?}");
@@ -131,6 +134,7 @@ impl PatternCompiler {
                 let filter_query = format!(
                     "RETURN array::len({in_id}->{edge_table}[WHERE out = {out_id} AND {filter}]) > 0"
                 );
+                crate::metrics::record_query();
                 let filter_result: Option<serde_json::Value> =
                     db.query(&filter_query).await?.take(0)?;
                 let passes = filter_result.and_then(|v| v.as_bool()).unwrap_or(false);
@@ -171,6 +175,7 @@ impl PatternCompiler {
 
                 // Execute the action (RELATE) if the pattern has actions
                 if let Some(ref aq) = action_query {
+                    crate::metrics::record_query();
                     let mut query = db.query(aq);
                     for (alias, id) in &alias_ids {
                         query = query.bind((format!("alias_{alias}"), id.clone()));
@@ -215,6 +220,7 @@ impl PatternCompiler {
                     let old_json = serde_json::to_string(old)?;
                     let query =
                         format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
+                    crate::metrics::record_query();
                     let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
                     let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
                     if old_passed {
@@ -235,6 +241,7 @@ impl PatternCompiler {
             // For creates (before_state=None): check filter if present
             if let Some(ref filter) = vp.filter {
                 let query = format!("RETURN {vertex_id}[WHERE {filter}]");
+                crate::metrics::record_query();
                 let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
                 if is_absent_or_null(&result) {
                     debug!("check_vertex: vertex-only pattern {vertex_id} does not pass filter");
@@ -284,6 +291,7 @@ impl PatternCompiler {
                     let old_json = serde_json::to_string(old)?;
                     let query =
                         format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
+                    crate::metrics::record_query();
                     let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
                     let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
                     if !old_passed {
@@ -306,12 +314,14 @@ impl PatternCompiler {
 
             // Outgoing edges from this vertex
             let out_query = format!("RETURN {vertex_id}->{edge}.*");
+            crate::metrics::record_query();
             let out_edges: Vec<serde_json::Value> =
                 db.query(&out_query).await?.take(0).unwrap_or_default();
             edge_records.extend(out_edges);
 
             // Incoming edges to this vertex
             let in_query = format!("RETURN {vertex_id}<-{edge}.*");
+            crate::metrics::record_query();
             let in_edges: Vec<serde_json::Value> =
                 db.query(&in_query).await?.take(0).unwrap_or_default();
             edge_records.extend(in_edges);
@@ -422,6 +432,7 @@ impl PatternCompiler {
                         "RETURN {out_id} IN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
+                    crate::metrics::record_query();
                     let result: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
                     if !result
                         .into_iter()
@@ -440,6 +451,7 @@ impl PatternCompiler {
                         "RETURN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
+                    crate::metrics::record_query();
                     let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v2_alias,
@@ -468,6 +480,7 @@ impl PatternCompiler {
                         "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
                         edge = ep.edge,
                     );
+                    crate::metrics::record_query();
                     let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v1_alias,

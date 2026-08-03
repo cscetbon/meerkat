@@ -13,6 +13,7 @@ impl PatternCompiler {
     async fn load_checkpoint(&self, db: &Surreal<Any>) -> Result<Option<i64>, Box<dyn Error + Send + Sync>> {
         let key = format!("_checkpoint:p_{}", self.pattern_hash);
         let query = format!("SELECT ts FROM ONLY {key}");
+        crate::metrics::record_query();
         match db.query(&query).await {
             Ok(mut response) => {
                 let result: Option<serde_json::Value> = response.take(0).unwrap_or(None);
@@ -27,8 +28,10 @@ impl PatternCompiler {
     async fn save_checkpoint(&self, db: &Surreal<Any>, ts: i64) -> Result<(), Box<dyn Error + Send + Sync>> {
         let key = format!("_checkpoint:p_{}", self.pattern_hash);
         // Ensure the table exists, then upsert the checkpoint record
+        crate::metrics::record_query();
         db.query("DEFINE TABLE IF NOT EXISTS _checkpoint SCHEMALESS")
             .await?;
+        crate::metrics::record_query();
         db.query(format!("UPSERT {key} SET ts = {ts}")).await?;
         Ok(())
     }
@@ -36,6 +39,7 @@ impl PatternCompiler {
     /// Advance the checkpoint to "now" so that a subsequent `catch_up` only
     /// scans edges/vertices created after this point.
     pub async fn advance_checkpoint(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error + Send + Sync>> {
+        crate::metrics::record_query();
         let now_result: Option<serde_json::Value> =
             db.query("RETURN time::nano()").await?.take(0)?;
         if let Some(now) = now_result.and_then(|v| v.as_i64()) {
@@ -77,6 +81,7 @@ impl PatternCompiler {
             Some(f) => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint} AND {f}"),
             None => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint}"),
         };
+        crate::metrics::record_query();
         let vertices: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
         let ids: Vec<String> = vertices.iter().filter_map(row_id_string).collect();
         let outcomes = join_all(ids.iter().map(|id| self.check_vertex(db, id, None))).await;
@@ -102,6 +107,7 @@ impl PatternCompiler {
         // Edge sweep — process edges created after the checkpoint
         for table in self.input_edge_tables() {
             let query = format!("SELECT in, out FROM {table} WHERE created_at > {checkpoint}");
+            crate::metrics::record_query();
             let edges: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
             let outcomes = join_all(edges.iter().filter_map(|edge| {
                 let in_id = edge.get("in").and_then(|v| v.as_str())?;
@@ -144,6 +150,7 @@ impl PatternCompiler {
             let select = self.output_select_clause();
             let mut all = Vec::new();
             for action in &self.actions {
+                crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db
                     .query(format!("SELECT {select} FROM {}", action.edge))
                     .await?
@@ -163,6 +170,7 @@ impl PatternCompiler {
                 } else {
                     format!("SELECT * FROM {}", vp.table)
                 };
+                crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
                 for row in &rows {
                     let Some(vertex_id_str) = row_id_string(row) else {

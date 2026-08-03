@@ -20,6 +20,7 @@ impl PatternCompiler {
 
         let mut edge_rows = Vec::new();
         for ep in &self.edge_patterns {
+            crate::metrics::record_query();
             let rows: Vec<EdgeRow> = db
                 .query(format!("SELECT in, out FROM {}", ep.edge))
                 .await?
@@ -67,6 +68,7 @@ impl PatternCompiler {
         stmts.push(format!("RETURN {return_obj}"));
         let return_idx = stmts.len() - 1;
 
+        crate::metrics::record_query();
         let mut query = db.query(stmts.join(";\n"));
         for (alias, id) in alias_values {
             query = query.bind((format!("alias_{alias}"), id.clone()));
