@@ -211,10 +211,12 @@ async fn drain_and_match(
 
 /// Unified poller: drains `touched_edges` and `touched_vertices` written during
 /// ingestion and runs per-edge / per-vertex pattern matching.
+#[allow(clippy::too_many_arguments)]
 async fn run_poller(
     db: Surreal<Any>,
     compilers: Arc<Vec<PatternCompiler>>,
     stop: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
     printed: Arc<Mutex<HashSet<String>>>,
     mp: MultiProgress,
     show_time: bool,
@@ -223,8 +225,13 @@ async fn run_poller(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        ticker.tick().await;
-        let should_stop = stop.load(Ordering::Relaxed);
+        // Wake on the tick *or* immediately on shutdown. Waiting for the next
+        // tick to notice `stop` added up to a full second to every run and
+        // quantized total runtime to 1s boundaries.
+        let should_stop = tokio::select! {
+            _ = ticker.tick() => stop.load(Ordering::Relaxed),
+            _ = shutdown.notified() => true,
+        };
 
         drain_and_match(
             &db,
@@ -362,23 +369,28 @@ async fn run_pipeline(
 
     let printed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (db_p, cs, stp, pt, mp, te, tv) = (
+    // `notify_one` stores a permit, so the signal is not lost if the poller
+    // happens not to be waiting when shutdown is requested.
+    let shutdown = Arc::new(Notify::new());
+    let (db_p, cs, stp, sd, pt, mp, te, tv) = (
         db.clone(),
         compilers.clone(),
         stop.clone(),
+        shutdown.clone(),
         printed.clone(),
         m.clone(),
         touched_edges.clone(),
         touched_vertices.clone(),
     );
-    let poller = tokio::spawn(run_poller(db_p, cs, stp, pt, mp, show_time, te, tv));
+    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, pt, mp, show_time, te, tv));
 
     for h in handles {
         h.await.expect("Task failed");
     }
 
-    // Stop the poller
+    // Stop the poller — set the flag, then wake it immediately.
     stop.store(true, Ordering::Relaxed);
+    shutdown.notify_one();
     poller.await.expect("Poller failed");
 
     // Drain any touched edges/vertices the poller didn't process on its
@@ -909,6 +921,12 @@ patterns:
         // poller has nothing to check.
         if std::env::var("MEERKAT_BENCH_NO_PATTERNS").is_ok() {
             config.patterns.clear();
+        }
+        // Isolates per-source VRL cost: every CSV row is broadcast to every
+        // source, so if wall time scales with source count, VRL dominates.
+        if let Ok(n) = std::env::var("MEERKAT_BENCH_SOURCES") {
+            let n: usize = n.parse().unwrap_or(config.sources.len());
+            config.sources.truncate(n);
         }
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
