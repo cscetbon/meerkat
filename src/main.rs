@@ -903,7 +903,13 @@ patterns:
             ),
         };
 
-        let config = preloaded_db_config();
+        let mut config = preloaded_db_config();
+        // Isolates ingest cost from matching cost: with no patterns the
+        // pipeline still reads, transforms, and writes everything, but the
+        // poller has nothing to check.
+        if std::env::var("MEERKAT_BENCH_NO_PATTERNS").is_ok() {
+            config.patterns.clear();
+        }
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
