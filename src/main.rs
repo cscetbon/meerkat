@@ -1,7 +1,6 @@
 use crate::prelude::*;
 #[macro_use]
 extern crate pest_derive;
-use crate::utils::{get_node_id, is_absent_or_null};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use pattern::compiler::{PatternCompiler, TriggerContext};
@@ -14,10 +13,7 @@ use std::sync::{
 use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::types::ToSql;
 use tokio::sync::Notify;
-use tokio_retry::Retry;
-use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tokio_stream::StreamExt;
 use tracing::error;
 
@@ -29,14 +25,9 @@ mod metrics;
 mod pattern;
 mod prelude;
 mod utils;
+mod writer;
 
-/// Map of touched edge connections `(table, in_id, out_id)` to their `before_state` captured at write time.
-/// `None` = genuinely new edge; `Some(old)` = updated edge.
-type TouchedEdgeMap = Arc<Mutex<HashMap<(String, String, String), Option<serde_json::Value>>>>;
-
-/// Map of touched vertex IDs (e.g. "person:1") to their `before_state` captured at write time.
-/// `None` = genuinely new vertex; `Some(old)` = updated vertex.
-type TouchedVertexMap = Arc<Mutex<HashMap<String, Option<serde_json::Value>>>>;
+use crate::writer::{TouchedEdgeMap, TouchedVertexMap};
 
 async fn scrape_source_data(
     path: String,
@@ -119,7 +110,7 @@ fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::
 }
 
 /// Ensures `content` has a normalized RFC3339 `timestamp` field.
-fn handle_timestamp(content: &mut serde_json::Value) {
+pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
     let fallback = synthetic_timestamp(content);
     if let serde_json::Value::Object(ref mut map) = *content {
         let parsed = match map.get("timestamp") {
@@ -138,95 +129,15 @@ fn handle_timestamp(content: &mut serde_json::Value) {
     }
 }
 
-async fn upsert_vertex(
-    vertex: &serde_json::Value,
-    db: &Surreal<Any>,
-    touched_vertices: &TouchedVertexMap,
-) {
-    let vertex_id = get_node_id(vertex, "id");
-    let id_sql = vertex_id.to_sql();
-    let mut content = vertex["content"].clone();
-    handle_timestamp(&mut content);
-
-    let strategy = ExponentialBackoff::from_millis(500)
-        .max_delay(Duration::from_secs(64))
-        .map(jitter)
-        .take(10);
-
-    // Use raw UPSERT ... RETURN BEFORE to capture before_state for vertex trigger detection
-    let content_str = serde_json::to_string(&content).unwrap_or_default();
-    match Retry::spawn(strategy, || {
-        let query_str = format!("UPSERT {id_sql} MERGE {content_str} RETURN BEFORE");
-        crate::metrics::record_write();
-        async { db.query(query_str).await }
-    })
-    .await
-    {
-        Ok(mut response) => {
-            let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
-            let before_state = if is_absent_or_null(&before) {
-                None
-            } else {
-                before
-            };
-            touched_vertices
-                .lock()
-                .unwrap()
-                .insert(id_sql, before_state);
-        }
-        Err(err) => {
-            error!("Failed to upsert vertex '{}': {}", id_sql, err);
-        }
-    }
-}
-
 async fn process_graph(
     graph_data: &serde_json::Value,
     db: &Surreal<Any>,
     touched_edges: &TouchedEdgeMap,
     touched_vertices: &TouchedVertexMap,
 ) {
-    for vertex in graph_data["vertices"].as_array().into_iter().flatten() {
-        upsert_vertex(vertex, db, touched_vertices).await;
-    }
-    for edge in graph_data["edges"].as_array().into_iter().flatten() {
-        let from = get_node_id(edge, "from").to_sql();
-        let to = get_node_id(edge, "to").to_sql();
-        let id = get_node_id(&edge["content"], "id").to_sql();
-        let direction = edge["direction"].as_str().unwrap();
-        let mut content = edge["content"].clone();
-        handle_timestamp(&mut content);
-        if let Some(m) = content.as_object_mut() {
-            m.remove("id");
-        }
-        let relation = format!("{from}{direction}{id}{direction}{to}");
-        crate::metrics::record_write();
-        match db
-            .query(format!("RELATE {relation} CONTENT {content} RETURN BEFORE"))
-            .await
-        {
-            Ok(mut response) => {
-                // Capture before_state: None = new edge, Some(old) = updated edge
-                let before: Option<serde_json::Value> = response.take(0).unwrap_or(None);
-                let before_state = if is_absent_or_null(&before) {
-                    None
-                } else {
-                    before
-                };
-                let table = id.split_once(':').map(|(t, _)| t).unwrap_or("").to_string();
-                let (in_id, out_id) = if direction == "<-" {
-                    (to.clone(), from.clone())
-                } else {
-                    (from.clone(), to.clone())
-                };
-                touched_edges
-                    .lock()
-                    .unwrap()
-                    .insert((table, in_id, out_id), before_state);
-            }
-            Err(err) => error!("Failed to create edge {relation}: {err}"),
-        }
-    }
+    let mut seq = 0u64;
+    let stmts = writer::build_statements(graph_data, &mut seq);
+    writer::flush(db, stmts, touched_edges, touched_vertices).await;
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
