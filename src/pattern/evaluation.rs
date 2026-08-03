@@ -39,12 +39,29 @@ impl PatternCompiler {
 
     /// Build the `[WHERE ...]` clause for an edge traversal, combining an optional
     /// edge filter with an optional completing-piece timestamp constraint.
-    fn build_edge_where_clause(edge_filter: &Option<String>, before_time: Option<i64>) -> String {
-        match (edge_filter.as_deref(), before_time) {
+    /// `before_time` is a SurrealQL *expression* (e.g. `$__t`) rather than a
+    /// literal, so the trigger edge's `created_at` can be computed by a `LET`
+    /// in the same round trip instead of a preceding query.
+    ///
+    /// The `IS NONE` guard preserves the previous behaviour: when the
+    /// timestamp could not be determined, no timestamp constraint applies.
+    /// Without it, `created_at < NONE` would silently reject every candidate.
+    fn build_edge_where_clause(edge_filter: &Option<String>, before_time: Option<&str>) -> String {
+        let ts = before_time.map(|t| format!("({t} IS NONE OR created_at < {t})"));
+        match (edge_filter.as_deref(), ts) {
             (None, None) => String::new(),
             (Some(f), None) => format!("[WHERE {f}]"),
-            (None, Some(t)) => format!("[WHERE created_at < {t}]"),
-            (Some(f), Some(t)) => format!("[WHERE created_at < {t} AND {f}]"),
+            (None, Some(t)) => format!("[WHERE {t}]"),
+            (Some(f), Some(t)) => format!("[WHERE {t} AND {f}]"),
+        }
+    }
+
+    /// Prefix a traversal query with the optional `LET $__t = ...` statement
+    /// and return the statement index its result lands at.
+    fn with_ts_let(ts_let: Option<&str>, query: String) -> (String, usize) {
+        match ts_let {
+            Some(l) => (format!("{l};\n{query}"), 1),
+            None => (query, 0),
         }
     }
 
@@ -106,17 +123,15 @@ impl PatternCompiler {
                 }
             }
 
-            // --- Determine before_time for the completing piece check ---
-            let before_time: Option<i64> = if !skip_edge_staleness && edge_before_state.is_none() {
-                // EdgeTrigger with before_state=None → create → fetch created_at
-                let ts_query = format!(
-                    "RETURN array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at)"
-                );
-                crate::metrics::record_query();
-                let ts_result: Option<serde_json::Value> = db.query(&ts_query).await?.take(0)?;
-                let ts = ts_result.and_then(|v| v.as_i64());
-                debug!("check_edge: trigger edge {edge_table} {in_id}->{out_id} created_at={ts:?}");
-                ts
+            // --- Completing-piece timestamp constraint ---
+            // Rather than fetching the trigger edge's created_at in its own
+            // round trip, bind it with a LET that rides along with each
+            // traversal query below.
+            let ts_let: Option<String> = if !skip_edge_staleness && edge_before_state.is_none() {
+                // EdgeTrigger with before_state=None → create
+                Some(format!(
+                    "LET $__t = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at)"
+                ))
             } else {
                 // VertexTrigger or EdgeTrigger with update → no timestamp constraint
                 None
@@ -160,7 +175,7 @@ impl PatternCompiler {
                 .collect();
 
             let matches = self
-                .check_remaining_db(db, aliases, &remaining, before_time)
+                .check_remaining_db(db, aliases, &remaining, ts_let.as_deref())
                 .await?;
             for full_aliases in matches {
                 let alias_ids: HashMap<String, RecordId> = full_aliases
@@ -348,7 +363,7 @@ impl PatternCompiler {
         db: &'a Surreal<Any>,
         aliases: HashMap<String, String>,
         remaining: &'a [usize],
-        before_time: Option<i64>,
+        ts_let: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error + Send + Sync>>>
@@ -399,7 +414,8 @@ impl PatternCompiler {
             let v2_val = v2_alias.and_then(|a| aliases.get(a));
 
             // Build the WHERE clause combining edge_filter and before_time
-            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, before_time);
+            let ts_expr = ts_let.map(|_| "$__t");
+            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, ts_expr);
 
             // Map v1/v2 to SurrealDB in/out: Right → v1=in,v2=out; Left → v2=in,v1=out
             // In SurrealDB: RELATE A->edge->B stores in=A, out=B
@@ -419,8 +435,9 @@ impl PatternCompiler {
                         "RETURN {out_id} IN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
+                    let (sql, idx) = Self::with_ts_let(ts_let, query);
                     crate::metrics::record_query();
-                    let result: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    let result: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
                     if !result
                         .into_iter()
                         .next()
@@ -429,7 +446,7 @@ impl PatternCompiler {
                     {
                         return Ok(vec![]);
                     }
-                    self.check_remaining_db(db, aliases, &rest, before_time)
+                    self.check_remaining_db(db, aliases, &rest, ts_let)
                         .await
                 }
                 (Some(in_id), None) => {
@@ -438,8 +455,9 @@ impl PatternCompiler {
                         "RETURN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
+                    let (sql, idx) = Self::with_ts_let(ts_let, query);
                     crate::metrics::record_query();
-                    let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    let nodes: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v2_alias,
                         Direction::Left => v1_alias,
@@ -457,7 +475,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, ext, &rest, before_time).await?);
+                        all.extend(self.check_remaining_db(db, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }
@@ -467,8 +485,9 @@ impl PatternCompiler {
                         "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
                         edge = ep.edge,
                     );
+                    let (sql, idx) = Self::with_ts_let(ts_let, query);
                     crate::metrics::record_query();
-                    let nodes: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    let nodes: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v1_alias,
                         Direction::Left => v2_alias,
@@ -486,7 +505,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, ext, &rest, before_time).await?);
+                        all.extend(self.check_remaining_db(db, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }
