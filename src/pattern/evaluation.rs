@@ -1,4 +1,5 @@
 use super::compiler::{PatternCompiler, TriggerContext};
+use crate::coalesce::Coalescer;
 use super::matching::types::Direction;
 use crate::utils::{is_absent_or_null, parse_record_id};
 use std::collections::HashMap;
@@ -73,6 +74,23 @@ impl PatternCompiler {
     pub async fn check_edge(
         &self,
         db: &Surreal<Any>,
+        edge_table: &str,
+        in_id: &str,
+        out_id: &str,
+        trigger: TriggerContext,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        self.check_edge_with(db, None, edge_table, in_id, out_id, trigger)
+            .await
+    }
+
+    /// As [`check_edge`], but routes the traversal existence check through a
+    /// [`Coalescer`] when one is supplied, so that concurrently-checked edges
+    /// share a round trip. Behaviour is identical either way.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_edge_with(
+        &self,
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
         edge_table: &str,
         in_id: &str,
         out_id: &str,
@@ -175,7 +193,7 @@ impl PatternCompiler {
                 .collect();
 
             let matches = self
-                .check_remaining_db(db, aliases, &remaining, ts_let.as_deref())
+                .check_remaining_db(db, coalescer, aliases, &remaining, ts_let.as_deref())
                 .await?;
             for full_aliases in matches {
                 let alias_ids: HashMap<String, RecordId> = full_aliases
@@ -361,6 +379,7 @@ impl PatternCompiler {
     fn check_remaining_db<'a>(
         &'a self,
         db: &'a Surreal<Any>,
+        coalescer: Option<&'a Coalescer>,
         aliases: HashMap<String, String>,
         remaining: &'a [usize],
         ts_let: Option<&'a str>,
@@ -435,9 +454,20 @@ impl PatternCompiler {
                         "RETURN {out_id} IN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
+                    // Hot path: one of these per touched edge. Batched via the
+                    // coalescer when the caller supplied one.
                     let (sql, idx) = Self::with_ts_let(ts_let, query);
-                    crate::metrics::record_query();
-                    let result: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
+                    let result: Vec<serde_json::Value> = match coalescer {
+                        Some(c) => {
+                            let stmts =
+                                sql.split(";\n").map(str::to_string).collect::<Vec<_>>();
+                            c.query(stmts, idx).await
+                        }
+                        None => {
+                            crate::metrics::record_query();
+                            db.query(&sql).await?.take(idx)?
+                        }
+                    };
                     if !result
                         .into_iter()
                         .next()
@@ -446,7 +476,7 @@ impl PatternCompiler {
                     {
                         return Ok(vec![]);
                     }
-                    self.check_remaining_db(db, aliases, &rest, ts_let)
+                    self.check_remaining_db(db, coalescer, aliases, &rest, ts_let)
                         .await
                 }
                 (Some(in_id), None) => {
@@ -475,7 +505,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, ext, &rest, ts_let).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }
@@ -505,7 +535,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, ext, &rest, ts_let).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }

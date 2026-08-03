@@ -18,6 +18,7 @@ use tokio_stream::StreamExt;
 use tracing::error;
 
 mod cli;
+mod coalesce;
 mod database;
 mod graph;
 mod ingest;
@@ -172,14 +173,18 @@ async fn drain_and_match(
     printed: &Mutex<HashSet<String>>,
 ) {
     let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
+    // These futures are all polled by this one task, so they each enqueue and
+    // park before the coalescer runs — which is what lets it batch them.
+    let coalescer = coalesce::Coalescer::new(db.clone());
     let edge_outcomes = futures::future::join_all(edge_entries.iter().flat_map(
         |((table, in_id, out_id), before_state)| {
             let trigger = TriggerContext::EdgeTrigger {
                 before_state: before_state.clone(),
             };
-            compilers
-                .iter()
-                .map(move |c| c.check_edge(db, table, in_id, out_id, trigger.clone()))
+            let co = &coalescer;
+            compilers.iter().map(move |c| {
+                c.check_edge_with(db, Some(co), table, in_id, out_id, trigger.clone())
+            })
         },
     ))
     .await;
