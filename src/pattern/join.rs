@@ -56,21 +56,7 @@ impl PatternCompiler {
             .collect();
 
         let (content_lets, content) = self.compile_content(&alias_map);
-        let return_obj = if content.is_empty() {
-            format!(
-                "{{ {} }}",
-                alias_map
-                    .iter()
-                    .map(|(a, v)| format!("{a}: {v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            content
-                .strip_prefix(" CONTENT ")
-                .unwrap_or("{}")
-                .to_string()
-        };
+        let return_obj = Self::build_return_obj(&alias_map, &content);
 
         let mut stmts = content_lets;
         stmts.push(format!("RETURN {return_obj}"));

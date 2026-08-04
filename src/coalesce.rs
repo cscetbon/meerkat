@@ -1,18 +1,9 @@
-//! Query coalescing.
+//! Query coalescing: batches concurrently-issued queries into one round trip.
 //!
-//! Measured on SurrealDB 3.0.5 (`kv-mem`): issuing 2000 traversal checks one
-//! per round trip takes ~187 ms, while the same 2000 statements sent 250 at a
-//! time take ~32 ms — ~6x. Binding parameters instead of formatting the SQL
-//! text made no measurable difference, so the cost is per-round-trip
-//! dispatch, not parsing.
-//!
-//! `drain_and_match` already polls every `check_edge` concurrently in a single
-//! `join_all`. Those futures therefore all enqueue their query and park before
-//! the coalescer task next runs, which lets it pick them up in one batch
-//! without any timer — and without the matching logic knowing it happened.
-//!
-//! A batch of one behaves exactly like a direct query, so paths that issue
-//! queries sequentially (the sweep, the tests) are unaffected.
+//! Measured on SurrealDB 3.0.5 (`kv-mem`): 2000 traversal checks one per round
+//! trip take ~187ms; the same 2000 sent 250 at a time take ~32ms (~6x).
+//! Concurrently-polled callers all enqueue and park before the batch is taken,
+//! so no timer is needed; a batch of one behaves like a direct query.
 
 use std::collections::HashMap;
 use surrealdb::Surreal;
@@ -23,10 +14,8 @@ use tracing::debug;
 /// Upper bound on statements per round trip.
 const MAX_BATCH: usize = 256;
 
-/// How a statement's result should be taken. SurrealDB's `Response::take`
-/// is typed, and the two shapes are not interchangeable: `Option<Value>`
-/// errors on a multi-element array, while `Vec<Value>` does not accept a bare
-/// object. Each caller knows which its statement produces.
+/// How a statement's result should be taken: `Option<Value>` errors on a
+/// multi-element array, `Vec<Value>` doesn't accept a bare object.
 #[derive(Clone, Copy)]
 pub(crate) enum Take {
     /// A single value (e.g. `RETURN { .. }`). Yields `Null` when absent.
@@ -44,6 +33,8 @@ struct Job {
 }
 
 /// Batches concurrently-issued queries into multi-statement round trips.
+/// Cloning shares the same background batching task.
+#[derive(Clone)]
 pub(crate) struct Coalescer {
     tx: mpsc::UnboundedSender<Job>,
 }
@@ -79,19 +70,11 @@ impl Coalescer {
         want: usize,
         take: Take,
     ) -> serde_json::Value {
-        let empty = || match take {
-            Take::Single => serde_json::Value::Null,
-            Take::Many => serde_json::Value::Array(Vec::new()),
-        };
         let (reply, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(Job { stmts, want, take, reply })
-            .is_err()
-        {
-            return empty();
+        if self.tx.send(Job { stmts, want, take, reply }).is_err() {
+            return empty_for(take);
         }
-        rx.await.unwrap_or_else(|_| empty())
+        rx.await.unwrap_or_else(|_| empty_for(take))
     }
 }
 

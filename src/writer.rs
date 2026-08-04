@@ -15,9 +15,8 @@ use tokio_retry::RetryIf;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tracing::error;
 
-/// Errors that will fail identically on every attempt — retrying only burns
-/// the backoff budget. Malformed SurrealQL and validation failures are ours,
-/// not the server's.
+/// Errors that fail identically on every attempt — retrying only burns the
+/// backoff budget; validation/query failures are ours, not the server's.
 fn is_permanent(e: &surrealdb::Error) -> bool {
     e.is_query() || e.is_validation() || e.is_not_allowed()
 }
@@ -215,9 +214,10 @@ impl Batcher {
         }
     }
 
-    /// Bind-name counter, shared so names stay unique within a batch.
-    pub(crate) fn seq_handle(&mut self) -> &mut u64 {
-        &mut self.seq
+    /// Build and buffer the statements for one VRL record.
+    pub(crate) async fn push_record(&mut self, graph_data: &serde_json::Value) {
+        let stmts = build_statements(graph_data, &mut self.seq);
+        self.push(stmts).await;
     }
 
     pub(crate) async fn push(&mut self, stmts: Vec<Stmt>) {
@@ -376,8 +376,7 @@ mod tests {
                 "vertices": [ { "id": { "person": i }, "content": { "n": i } } ],
                 "edges": []
             });
-            let stmts = build_statements(&gd, b.seq_handle());
-            b.push(stmts).await;
+            b.push_record(&gd).await;
         }
         assert_eq!(tv.lock().unwrap().len(), 256, "threshold flush wrote 256");
         b.finish().await;

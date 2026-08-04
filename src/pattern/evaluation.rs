@@ -38,33 +38,18 @@ impl PatternCompiler {
         Ok(true)
     }
 
-    /// Build the `[WHERE ...]` clause for an edge traversal, combining an optional
-    /// edge filter with an optional completing-piece timestamp constraint.
-    /// `trigger_edge` is a SurrealQL *expression* naming the trigger edge
-    /// record (e.g. `$__e`) rather than a literal, so it can be computed by a
-    /// `LET` in the same round trip instead of a preceding query.
+    /// Build the `[WHERE ...]` clause for an edge traversal: an optional edge
+    /// filter plus, when `has_trigger`, ordering against the trigger edge
+    /// bound as `$__e` by `with_ts_let`.
     ///
-    /// The `IS NONE` guard preserves the previous behaviour: when the
-    /// timestamp could not be determined, no timestamp constraint applies.
-    /// Without it, `created_at < NONE` would silently reject every candidate.
-    ///
-    /// The `id` tiebreaker matters: `time::nano()` only has microsecond
-    /// resolution, so edges written in the same microsecond share a
-    /// `created_at`. Under a strict `<` a tied pair is mutually invisible and
-    /// the match is lost entirely. Ordering by `(created_at, id)` is a total
-    /// order, so exactly one edge of any tied set sees all the others — which
-    /// is the same "report once, from the last-written edge" rule the strict
-    /// comparison was implementing.
-    fn build_edge_where_clause(
-        edge_filter: &Option<String>,
-        trigger_edge: Option<&(String, String)>,
-    ) -> String {
-        let ts = trigger_edge.map(|(created_at, id)| {
-            format!(
-                "({created_at} IS NONE OR created_at < {created_at} \
-                 OR (created_at = {created_at} AND id < {id}))"
-            )
-        });
+    /// `id` breaks ties because `time::nano()` only has microsecond
+    /// resolution: edges written in the same microsecond would otherwise be
+    /// mutually invisible under a strict `<` and the match would be lost.
+    fn build_edge_where_clause(edge_filter: &Option<String>, has_trigger: bool) -> String {
+        let ts = has_trigger.then_some(
+            "($__e.created_at IS NONE OR created_at < $__e.created_at \
+             OR (created_at = $__e.created_at AND id < $__e.id))",
+        );
         match (edge_filter.as_deref(), ts) {
             (None, None) => String::new(),
             (Some(f), None) => format!("[WHERE {f}]"),
@@ -73,23 +58,38 @@ impl PatternCompiler {
         }
     }
 
-    /// Prefix a traversal query with the optional `LET $__t = ...` statement
-    /// and return the statement index its result lands at.
-    fn with_ts_let(ts_let: Option<&str>, query: String) -> (String, usize) {
+    /// Prefix a traversal query with the optional completing-piece `LET`,
+    /// returning the statements to send and the index of the query's result.
+    fn with_ts_let(ts_let: Option<&str>, query: String) -> (Vec<String>, usize) {
         match ts_let {
-            Some(l) => {
-                let n = l.split(";\n").count();
-                (format!("{l};\n{query}"), n)
-            }
-            None => (query, 0),
+            Some(l) => (vec![l.to_string(), query], 1),
+            None => (vec![query], 0),
         }
     }
 
-    /// Per-edge matching: check if a single new/updated edge completes any pattern.
-    /// Uses targeted DB queries instead of full table scans.
-    /// `in_id`/`out_id` are SurrealQL record ID strings (e.g. "person:1").
-    /// `trigger`: describes what triggered this call (edge create/update, or vertex change).
-    /// Returns output values for each match found, ready for display.
+    /// Run a traversal's statements through the coalescer if supplied, else
+    /// directly. Always yields a `Vec` (empty on failure or a non-array result).
+    async fn run_traversal(
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        stmts: Vec<String>,
+        idx: usize,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        match coalescer {
+            Some(c) => match c.query(stmts, idx, Take::Many).await {
+                serde_json::Value::Array(a) => Ok(a),
+                _ => Ok(Vec::new()),
+            },
+            None => {
+                crate::metrics::record_query();
+                Ok(db.query(stmts.join(";\n")).await?.take(idx)?)
+            }
+        }
+    }
+
+    /// Check whether a single new/updated edge completes any pattern, via
+    /// targeted queries rather than a full table scan. Returns one output
+    /// value per match found.
     pub async fn check_edge(
         &self,
         db: &Surreal<Any>,
@@ -102,9 +102,8 @@ impl PatternCompiler {
             .await
     }
 
-    /// As [`check_edge`], but routes the traversal existence check through a
-    /// [`Coalescer`] when one is supplied, so that concurrently-checked edges
-    /// share a round trip. Behaviour is identical either way.
+    /// As [`check_edge`], but batches its traversal queries through a
+    /// [`Coalescer`] when one is supplied. Behaviour is identical either way.
     pub async fn check_edge_with(
         &self,
         db: &Surreal<Any>,
@@ -159,27 +158,13 @@ impl PatternCompiler {
                 }
             }
 
-            // --- Completing-piece timestamp constraint ---
-            // The traversals below order candidates against the trigger edge's
-            // (created_at, id). Bind that pair with a LET that rides along in
-            // the same round trip rather than fetching it in its own.
-            //
-            // One traversal, not one per field: this statement runs on every
-            // touched edge, and it materializes every edge of `in_id` in that
-            // table before filtering down to one.
-            let (ts_parts, ts_let): (Option<(String, String)>, Option<String>) =
-                if !skip_edge_staleness && edge_before_state.is_none() {
-                    // EdgeTrigger with before_state=None → create
-                    (
-                        Some(("$__e.created_at".to_string(), "$__e.id".to_string())),
-                        Some(format!(
-                            "LET $__e = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*)"
-                        )),
-                    )
-                } else {
-                    // VertexTrigger or EdgeTrigger with update → no constraint
-                    (None, None)
-                };
+            // On a create, bind the trigger edge as $__e so the traversals
+            // below can order against it in the same round trip. Runs on
+            // every touched edge, so this is one traversal, not one per field.
+            let is_create = !skip_edge_staleness && edge_before_state.is_none();
+            let ts_let: Option<String> = is_create.then(|| {
+                format!("LET $__e = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*)")
+            });
 
             // --- Verify trigger edge passes its own edge filter (if any) ---
             // The staleness check only evaluates the OLD state against the filter.
@@ -219,14 +204,7 @@ impl PatternCompiler {
                 .collect();
 
             let matches = self
-                .check_remaining_db(
-                    db,
-                    coalescer,
-                    aliases,
-                    &remaining,
-                    ts_let.as_deref(),
-                    ts_parts.as_ref(),
-                )
+                .check_remaining_db(db, coalescer, aliases, &remaining, ts_let.as_deref())
                 .await?;
             for full_aliases in matches {
                 let alias_ids: HashMap<String, RecordId> = full_aliases
@@ -246,13 +224,25 @@ impl PatternCompiler {
         Ok(results)
     }
 
-    /// Process a vertex trigger: for each edge pattern that references this vertex's table
-    /// with a filter, find connected edges and re-evaluate the pattern.
-    /// Also handles standalone vertex-only patterns.
-    /// Returns output values for each match found.
+    /// For each edge pattern filtered on this vertex's table (plus any
+    /// standalone vertex-only pattern), re-evaluate against connected edges.
+    /// Returns one output value per match found.
     pub async fn check_vertex(
         &self,
         db: &Surreal<Any>,
+        vertex_id: &str,
+        before_state: Option<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        self.check_vertex_with(db, None, vertex_id, before_state)
+            .await
+    }
+
+    /// As [`check_vertex`], but batches its traversal queries (and the edges
+    /// it re-checks) through a [`Coalescer`] when one is supplied.
+    pub async fn check_vertex_with(
+        &self,
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
         vertex_id: &str,
         before_state: Option<serde_json::Value>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
@@ -363,26 +353,27 @@ impl PatternCompiler {
                 }
             }
 
-            // Find connected edges via traversals (Rule 4)
-            // Determine edge direction relative to this vertex
+            // Find connected edges via traversals (Rule 4), both directions
+            // relative to this vertex.
             let edge = &ep.edge;
-            let mut edge_records: Vec<serde_json::Value> = Vec::new();
+            let mut edge_records = Self::run_traversal(
+                db,
+                coalescer,
+                vec![format!("RETURN {vertex_id}->{edge}.*")],
+                0,
+            )
+            .await?;
+            edge_records.extend(
+                Self::run_traversal(
+                    db,
+                    coalescer,
+                    vec![format!("RETURN {vertex_id}<-{edge}.*")],
+                    0,
+                )
+                .await?,
+            );
 
-            // Outgoing edges from this vertex
-            let out_query = format!("RETURN {vertex_id}->{edge}.*");
-            crate::metrics::record_query();
-            let out_edges: Vec<serde_json::Value> =
-                db.query(&out_query).await?.take(0).unwrap_or_default();
-            edge_records.extend(out_edges);
-
-            // Incoming edges to this vertex
-            let in_query = format!("RETURN {vertex_id}<-{edge}.*");
-            crate::metrics::record_query();
-            let in_edges: Vec<serde_json::Value> =
-                db.query(&in_query).await?.take(0).unwrap_or_default();
-            edge_records.extend(in_edges);
-
-            // For each connected edge, call check_edge with VertexTrigger
+            // Re-evaluate each connected edge as if it had just been written.
             for edge_rec in &edge_records {
                 let Some(in_id) = edge_rec.get("in").and_then(|v| v.as_str()) else {
                     continue;
@@ -392,7 +383,14 @@ impl PatternCompiler {
                 };
 
                 match self
-                    .check_edge(db, edge, in_id, out_id, TriggerContext::VertexTrigger)
+                    .check_edge_with(
+                        db,
+                        coalescer,
+                        edge,
+                        in_id,
+                        out_id,
+                        TriggerContext::VertexTrigger,
+                    )
                     .await
                 {
                     Ok(matches) => results.extend(matches),
@@ -409,11 +407,9 @@ impl PatternCompiler {
     /// Recursively check remaining patterns using targeted DB queries.
     /// Aliases map alias names to SurrealQL record ID strings.
     ///
-    /// `ts_parts`: when `Some((created_at_expr, id_expr))`, orders every edge
-    /// traversal against the trigger edge (completing-piece check for creates).
-    /// When `None`, queries current state only (updates and vertex triggers).
-    /// `ts_let` is the statement that defines those expressions, if they need
-    /// one.
+    /// When `ts_let` is set, every edge traversal orders against the trigger
+    /// edge it binds (completing-piece check for creates); `None` queries
+    /// current state only (updates and vertex triggers).
     fn check_remaining_db<'a>(
         &'a self,
         db: &'a Surreal<Any>,
@@ -421,7 +417,6 @@ impl PatternCompiler {
         aliases: HashMap<String, String>,
         remaining: &'a [usize],
         ts_let: Option<&'a str>,
-        ts_parts: Option<&'a (String, String)>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error + Send + Sync>>>
@@ -471,8 +466,7 @@ impl PatternCompiler {
             let v1_val = v1_alias.and_then(|a| aliases.get(a));
             let v2_val = v2_alias.and_then(|a| aliases.get(a));
 
-            // Build the WHERE clause combining edge_filter and before_time
-            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, ts_parts);
+            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, ts_let.is_some());
 
             // Map v1/v2 to SurrealDB in/out: Right → v1=in,v2=out; Left → v2=in,v1=out
             // In SurrealDB: RELATE A->edge->B stores in=A, out=B
@@ -487,28 +481,14 @@ impl PatternCompiler {
 
             match (in_val, out_val) {
                 (Some(in_id), Some(out_id)) => {
-                    // Both known: graph traversal existence check (Rule 1)
+                    // Both known: graph traversal existence check (Rule 1).
+                    // Hot path: one of these per touched edge.
                     let query = format!(
                         "RETURN {out_id} IN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
-                    // Hot path: one of these per touched edge. Batched via the
-                    // coalescer when the caller supplied one.
-                    let (sql, idx) = Self::with_ts_let(ts_let, query);
-                    let result: Vec<serde_json::Value> = match coalescer {
-                        Some(c) => {
-                            let stmts =
-                                sql.split(";\n").map(str::to_string).collect::<Vec<_>>();
-                            match c.query(stmts, idx, Take::Many).await {
-                                serde_json::Value::Array(a) => a,
-                                _ => Vec::new(),
-                            }
-                        }
-                        None => {
-                            crate::metrics::record_query();
-                            db.query(&sql).await?.take(idx)?
-                        }
-                    };
+                    let (stmts, idx) = Self::with_ts_let(ts_let, query);
+                    let result = Self::run_traversal(db, coalescer, stmts, idx).await?;
                     if !result
                         .into_iter()
                         .next()
@@ -517,7 +497,7 @@ impl PatternCompiler {
                     {
                         return Ok(vec![]);
                     }
-                    self.check_remaining_db(db, coalescer, aliases, &rest, ts_let, ts_parts)
+                    self.check_remaining_db(db, coalescer, aliases, &rest, ts_let)
                         .await
                 }
                 (Some(in_id), None) => {
@@ -526,9 +506,8 @@ impl PatternCompiler {
                         "RETURN {in_id}->{edge}{where_clause}->{out_table}",
                         edge = ep.edge,
                     );
-                    let (sql, idx) = Self::with_ts_let(ts_let, query);
-                    crate::metrics::record_query();
-                    let nodes: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
+                    let (stmts, idx) = Self::with_ts_let(ts_let, query);
+                    let nodes = Self::run_traversal(db, coalescer, stmts, idx).await?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v2_alias,
                         Direction::Left => v1_alias,
@@ -546,7 +525,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let, ts_parts).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }
@@ -556,9 +535,8 @@ impl PatternCompiler {
                         "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
                         edge = ep.edge,
                     );
-                    let (sql, idx) = Self::with_ts_let(ts_let, query);
-                    crate::metrics::record_query();
-                    let nodes: Vec<serde_json::Value> = db.query(&sql).await?.take(idx)?;
+                    let (stmts, idx) = Self::with_ts_let(ts_let, query);
+                    let nodes = Self::run_traversal(db, coalescer, stmts, idx).await?;
                     let unknown_alias = match ep.direction {
                         Direction::Right => v1_alias,
                         Direction::Left => v2_alias,
@@ -576,7 +554,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let, ts_parts).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
                     }
                     Ok(all)
                 }

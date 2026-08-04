@@ -12,19 +12,15 @@ pub fn record_query() {
     QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Record one round trip that is a graph *write* (vertex upsert or edge
-/// relate). Also counts toward `query_count()`; the split tells us how much
-/// of the total the write path is responsible for.
+/// Record one round trip that is a graph write. Also counts toward
+/// `query_count()`, so the split shows write vs. total traffic.
 pub fn record_write() {
     QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
     WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Round trips attributable to the write path since the last `reset()`.
-///
-/// Only the benchmark and tests read the counters today; the recording side
-/// (`record_query`/`record_write`) is always compiled in so instrumentation
-/// cannot drift out of sync with the code it measures.
+/// `record_write` itself has no `#[cfg(test)]` gate, unlike this getter.
 #[cfg(test)]
 pub fn write_count() -> u64 {
     WRITE_COUNT.load(Ordering::Relaxed)

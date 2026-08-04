@@ -7,12 +7,25 @@ use surrealdb::types::{RecordId, ToSql};
 use crate::coalesce::{Coalescer, Take};
 
 impl PatternCompiler {
-    /// Run the pattern's actions and fetch the match output in a **single**
-    /// round trip.
-    ///
-    /// Previously these were two queries per match, and both independently
-    /// emitted the same `LET $data_<alias> = (SELECT ... )` prelude. Combining
-    /// them halves the round trips and evaluates that prelude once.
+    /// Build the `RETURN` object for a match: `{ alias: value, ... }` when
+    /// there's no output projection, else the compiled `CONTENT` object.
+    pub(crate) fn build_return_obj(alias_map: &HashMap<String, String>, content: &str) -> String {
+        if content.is_empty() {
+            format!(
+                "{{ {} }}",
+                alias_map
+                    .iter()
+                    .map(|(a, v)| format!("{a}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            content.strip_prefix(" CONTENT ").unwrap_or("{}").to_string()
+        }
+    }
+
+    /// Runs the pattern's actions and fetches match output in one round trip:
+    /// separate queries would each re-evaluate the same per-alias SELECT prelude.
     pub(crate) async fn apply_action_and_fetch_output(
         &self,
         db: &Surreal<Any>,
@@ -44,21 +57,7 @@ impl PatternCompiler {
             ));
         }
 
-        let return_obj = if content.is_empty() {
-            format!(
-                "{{ {} }}",
-                alias_map
-                    .iter()
-                    .map(|(a, v)| format!("{a}: {v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            content
-                .strip_prefix(" CONTENT ")
-                .unwrap_or("{}")
-                .to_string()
-        };
+        let return_obj = Self::build_return_obj(&alias_map, &content);
         stmts.push(format!("RETURN {return_obj}"));
         let return_idx = stmts.len() - 1;
 

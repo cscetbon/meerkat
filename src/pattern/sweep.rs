@@ -149,15 +149,9 @@ impl PatternCompiler {
         self.query_results_before(db, None).await
     }
 
-    /// As [`query_results`], but when `before` is set returns only matches that
-    /// already existed at that watermark.
-    ///
-    /// This is how the final report avoids re-printing what the poller already
-    /// streamed, without remembering anything per match: every table a pattern
-    /// touches carries a `created_at` (see `compile()`), so "was this match
-    /// already there when the run started" is a query, not a set membership
-    /// test. `created_at` is READONLY and survives re-writes, so a pre-existing
-    /// match keeps its original timestamp even if its rows are touched again.
+    /// As [`query_results`], but when `before` is set returns only matches
+    /// that already existed at that watermark (`created_at` is `READONLY`,
+    /// so a pre-existing match keeps its timestamp even if touched again).
     pub async fn query_results_before(
         &self,
         db: &Surreal<Any>,

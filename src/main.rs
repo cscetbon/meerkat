@@ -160,42 +160,42 @@ fn print_match(mp: &MultiProgress, line: &str) {
     });
 }
 
-/// Cap on pattern checks in flight within one drain.
-///
-/// Must comfortably exceed the coalescer's `MAX_BATCH` so batches still fill
-/// up. Without a cap, one drain opens a future per touched edge — tens of
-/// thousands on a real file — and nothing is printed until the slowest of them
-/// finishes.
+/// Cap on pattern checks in flight within one drain — without it, a drain
+/// opens a future per touched edge (tens of thousands on a real file).
 const CHECKS_IN_FLIGHT: usize = 1024;
 
-/// Drain `touched_edges` and `touched_vertices`, running the (entry, compiler)
-/// checks concurrently — these are independent DB round trips — and print each
-/// match as soon as its own check completes.
-///
-/// Results are printed in completion order, not drain order. Drain order is
-/// `HashMap` iteration order, so it was never meaningful; waiting for the whole
-/// batch just to preserve it cost seconds of silence per drain once matching
-/// fell behind ingestion.
+/// Run checks through a bounded `buffer_unordered`, printing each match as
+/// its own check completes. Returns the count printed, in completion order.
+async fn run_checks<F>(checks: Vec<F>, mp: &MultiProgress, show_time: bool) -> usize
+where
+    F: std::future::Future<Output = Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>>,
+{
+    // `buffer_unordered` is futures' StreamExt; at module scope its `next`
+    // collides with tokio_stream's, so the call below disambiguates.
+    use futures::stream::StreamExt as _;
+    let mut stream = futures::stream::iter(checks).buffer_unordered(CHECKS_IN_FLIGHT);
+    let mut printed = 0usize;
+    while let Some(outcome) = futures::StreamExt::next(&mut stream).await {
+        for row in outcome.into_iter().flatten() {
+            printed += 1;
+            print_match(mp, &format_line(&row, show_time));
+        }
+    }
+    printed
+}
+
+/// Drain `touched_edges`/`touched_vertices`, running the (entry, compiler)
+/// checks concurrently through `coalescer`, printing each match as it completes.
 async fn drain_and_match(
     db: &Surreal<Any>,
     compilers: &[PatternCompiler],
     touched_edges: &TouchedEdgeMap,
     touched_vertices: &TouchedVertexMap,
+    coalescer: &coalesce::Coalescer,
     mp: &MultiProgress,
     show_time: bool,
 ) -> usize {
-    // Count only, never the matches themselves: the run must not accumulate
-    // per-match state. Suppressing repeats is the before/after comparison's
-    // job in `check_edge`, and the final report uses a timestamp watermark.
-    let mut printed = 0usize;
     let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
-    // These futures are all polled by this one task, so they each enqueue and
-    // park before the coalescer runs — which is what lets it batch them.
-    let coalescer = coalesce::Coalescer::new(db.clone());
-    // `buffer_unordered` comes from futures' StreamExt, which is imported
-    // locally: at module scope its `next` collides with tokio_stream's.
-    use futures::stream::StreamExt as _;
-
     let mut edge_checks = Vec::with_capacity(edge_entries.len() * compilers.len());
     for ((table, in_id, out_id), before_state) in &edge_entries {
         let trigger = TriggerContext::EdgeTrigger {
@@ -204,7 +204,7 @@ async fn drain_and_match(
         for c in compilers {
             edge_checks.push(c.check_edge_with(
                 db,
-                Some(&coalescer),
+                Some(coalescer),
                 table,
                 in_id,
                 out_id,
@@ -212,29 +212,16 @@ async fn drain_and_match(
             ));
         }
     }
-    let mut edge_checks = futures::stream::iter(edge_checks).buffer_unordered(CHECKS_IN_FLIGHT);
-    while let Some(outcome) = futures::StreamExt::next(&mut edge_checks).await {
-        for row in outcome.into_iter().flatten() {
-            printed += 1;
-            print_match(mp, &format_line(&row, show_time));
-        }
-    }
 
     let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
     let mut vertex_checks = Vec::with_capacity(vertex_entries.len() * compilers.len());
     for (vertex_id, before_state) in &vertex_entries {
         for c in compilers {
-            vertex_checks.push(c.check_vertex(db, vertex_id, before_state.clone()));
+            vertex_checks.push(c.check_vertex_with(db, Some(coalescer), vertex_id, before_state.clone()));
         }
     }
-    let mut vertex_checks = futures::stream::iter(vertex_checks).buffer_unordered(CHECKS_IN_FLIGHT);
-    while let Some(outcome) = futures::StreamExt::next(&mut vertex_checks).await {
-        for row in outcome.into_iter().flatten() {
-            printed += 1;
-            print_match(mp, &format_line(&row, show_time));
-        }
-    }
-    printed
+
+    run_checks(edge_checks, mp, show_time).await + run_checks(vertex_checks, mp, show_time).await
 }
 
 /// Unified poller: drains `touched_edges` and `touched_vertices` written during
@@ -245,6 +232,7 @@ async fn run_poller(
     compilers: Arc<Vec<PatternCompiler>>,
     stop: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
+    coalescer: coalesce::Coalescer,
     mp: MultiProgress,
     show_time: bool,
     touched_edges: TouchedEdgeMap,
@@ -253,9 +241,8 @@ async fn run_poller(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        // Wake on the tick *or* immediately on shutdown. Waiting for the next
-        // tick to notice `stop` added up to a full second to every run and
-        // quantized total runtime to 1s boundaries.
+        // Wake on the tick or immediately on shutdown — waiting for the next
+        // tick to notice `stop` quantized every run to 1s boundaries.
         let should_stop = tokio::select! {
             _ = ticker.tick() => stop.load(Ordering::Relaxed),
             _ = shutdown.notified() => true,
@@ -266,6 +253,7 @@ async fn run_poller(
             &compilers,
             &touched_edges,
             &touched_vertices,
+            &coalescer,
             &mp,
             show_time,
         )
@@ -391,9 +379,7 @@ async fn run_pipeline(
                     match program.resolve(serde_json::json!({ "msg": msg })) {
                         Ok(resolved) => {
                             if let Some(graph_data) = resolved.get("_meerkat_") {
-                                let stmts =
-                                    writer::build_statements(graph_data, batcher.seq_handle());
-                                batcher.push(stmts).await;
+                                batcher.push_record(graph_data).await;
                             }
                         }
                         Err(err) => error!("{err}"),
@@ -410,17 +396,21 @@ async fn run_pipeline(
     // `notify_one` stores a permit, so the signal is not lost if the poller
     // happens not to be waiting when shutdown is requested.
     let shutdown = Arc::new(Notify::new());
-    let (db_p, cs, stp, sd, pt, mp, te, tv) = (
+    // One coalescer for the whole run: cloning shares its background batching
+    // task rather than spawning a new one on every drain.
+    let coalescer = coalesce::Coalescer::new(db.clone());
+    let (db_p, cs, stp, sd, co, mp, te, tv, pt) = (
         db.clone(),
         compilers.clone(),
         stop.clone(),
         shutdown.clone(),
-        printed.clone(),
+        coalescer.clone(),
         m.clone(),
         touched_edges.clone(),
         touched_vertices.clone(),
+        printed.clone(),
     );
-    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, mp, show_time, te, tv, pt));
+    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, co, mp, show_time, te, tv, pt));
 
     for h in handles {
         h.await.expect("Task failed");
@@ -431,14 +421,14 @@ async fn run_pipeline(
     shutdown.notify_one();
     poller.await.expect("Poller failed");
 
-    // Drain any touched edges/vertices the poller didn't process on its
-    // final tick (race: ingestion may finish between the last drain and
-    // the should_stop check).
+    // Race: ingestion may finish between the poller's last drain and its
+    // should_stop check, so drain once more here.
     let tail = drain_and_match(
         db,
         &compilers,
         &touched_edges,
         &touched_vertices,
+        &coalescer,
         &m,
         show_time,
     )
@@ -456,10 +446,8 @@ async fn run_pipeline(
         let _catch_up_results = c.catch_up(db).await.expect("Match check failed");
     }
 
-    // The poller streamed everything this run produced. What it could not have
-    // seen is what already existed when the run started, so that — and only
-    // that — is what the final report adds. Selecting it by watermark means no
-    // record of individual matches has to be kept to tell the two apart.
+    // The poller already streamed everything from this run; the final report
+    // adds only what existed before it started, selected by watermark.
     let mut any_printed = printed.load(Ordering::Relaxed) > 0;
     for c in compilers.iter() {
         for row in c
