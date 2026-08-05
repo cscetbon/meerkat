@@ -4,7 +4,7 @@ extern crate pest_derive;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use itertools::Itertools;
 use pattern::compiler::{PatternCompiler, TriggerContext};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
     Arc, Mutex,
@@ -160,9 +160,22 @@ fn print_match(mp: &MultiProgress, line: &str) {
     });
 }
 
-/// Drain `touched_edges` and `touched_vertices`, running every (entry, compiler)
-/// check concurrently — these are independent DB round trips — and print any
-/// resulting matches in order.
+/// Cap on pattern checks in flight within one drain.
+///
+/// Must comfortably exceed the coalescer's `MAX_BATCH` so batches still fill
+/// up. Without a cap, one drain opens a future per touched edge — tens of
+/// thousands on a real file — and nothing is printed until the slowest of them
+/// finishes.
+const CHECKS_IN_FLIGHT: usize = 1024;
+
+/// Drain `touched_edges` and `touched_vertices`, running the (entry, compiler)
+/// checks concurrently — these are independent DB round trips — and print each
+/// match as soon as its own check completes.
+///
+/// Results are printed in completion order, not drain order. Drain order is
+/// `HashMap` iteration order, so it was never meaningful; waiting for the whole
+/// batch just to preserve it cost seconds of silence per drain once matching
+/// fell behind ingestion.
 async fn drain_and_match(
     db: &Surreal<Any>,
     compilers: &[PatternCompiler],
@@ -170,48 +183,58 @@ async fn drain_and_match(
     touched_vertices: &TouchedVertexMap,
     mp: &MultiProgress,
     show_time: bool,
-    printed: &Mutex<HashSet<String>>,
-) {
+) -> usize {
+    // Count only, never the matches themselves: the run must not accumulate
+    // per-match state. Suppressing repeats is the before/after comparison's
+    // job in `check_edge`, and the final report uses a timestamp watermark.
+    let mut printed = 0usize;
     let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
     // These futures are all polled by this one task, so they each enqueue and
     // park before the coalescer runs — which is what lets it batch them.
     let coalescer = coalesce::Coalescer::new(db.clone());
-    let edge_outcomes = futures::future::join_all(edge_entries.iter().flat_map(
-        |((table, in_id, out_id), before_state)| {
-            let trigger = TriggerContext::EdgeTrigger {
-                before_state: before_state.clone(),
-            };
-            let co = &coalescer;
-            compilers.iter().map(move |c| {
-                c.check_edge_with(db, Some(co), table, in_id, out_id, trigger.clone())
-            })
-        },
-    ))
-    .await;
-    for matches in edge_outcomes.into_iter().flatten() {
-        for row in &matches {
-            let line = format_line(row, show_time);
-            print_match(mp, &line);
-            printed.lock().unwrap().insert(line);
+    // `buffer_unordered` comes from futures' StreamExt, which is imported
+    // locally: at module scope its `next` collides with tokio_stream's.
+    use futures::stream::StreamExt as _;
+
+    let mut edge_checks = Vec::with_capacity(edge_entries.len() * compilers.len());
+    for ((table, in_id, out_id), before_state) in &edge_entries {
+        let trigger = TriggerContext::EdgeTrigger {
+            before_state: before_state.clone(),
+        };
+        for c in compilers {
+            edge_checks.push(c.check_edge_with(
+                db,
+                Some(&coalescer),
+                table,
+                in_id,
+                out_id,
+                trigger.clone(),
+            ));
+        }
+    }
+    let mut edge_checks = futures::stream::iter(edge_checks).buffer_unordered(CHECKS_IN_FLIGHT);
+    while let Some(outcome) = futures::StreamExt::next(&mut edge_checks).await {
+        for row in outcome.into_iter().flatten() {
+            printed += 1;
+            print_match(mp, &format_line(&row, show_time));
         }
     }
 
     let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
-    let vertex_outcomes = futures::future::join_all(vertex_entries.iter().flat_map(
-        |(vertex_id, before_state)| {
-            compilers
-                .iter()
-                .map(move |c| c.check_vertex(db, vertex_id, before_state.clone()))
-        },
-    ))
-    .await;
-    for matches in vertex_outcomes.into_iter().flatten() {
-        for row in &matches {
-            let line = format_line(row, show_time);
-            print_match(mp, &line);
-            printed.lock().unwrap().insert(line);
+    let mut vertex_checks = Vec::with_capacity(vertex_entries.len() * compilers.len());
+    for (vertex_id, before_state) in &vertex_entries {
+        for c in compilers {
+            vertex_checks.push(c.check_vertex(db, vertex_id, before_state.clone()));
         }
     }
+    let mut vertex_checks = futures::stream::iter(vertex_checks).buffer_unordered(CHECKS_IN_FLIGHT);
+    while let Some(outcome) = futures::StreamExt::next(&mut vertex_checks).await {
+        for row in outcome.into_iter().flatten() {
+            printed += 1;
+            print_match(mp, &format_line(&row, show_time));
+        }
+    }
+    printed
 }
 
 /// Unified poller: drains `touched_edges` and `touched_vertices` written during
@@ -222,11 +245,11 @@ async fn run_poller(
     compilers: Arc<Vec<PatternCompiler>>,
     stop: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
-    printed: Arc<Mutex<HashSet<String>>>,
     mp: MultiProgress,
     show_time: bool,
     touched_edges: TouchedEdgeMap,
     touched_vertices: TouchedVertexMap,
+    printed: Arc<AtomicUsize>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -238,16 +261,16 @@ async fn run_poller(
             _ = shutdown.notified() => true,
         };
 
-        drain_and_match(
+        let n = drain_and_match(
             &db,
             &compilers,
             &touched_edges,
             &touched_vertices,
             &mp,
             show_time,
-            &printed,
         )
         .await;
+        printed.fetch_add(n, Ordering::Relaxed);
 
         if should_stop {
             break;
@@ -295,6 +318,15 @@ async fn run_pipeline(
         compilers_vec.push(compiler);
     }
     let compilers = Arc::new(compilers_vec);
+
+    // Read the watermark from the database, not the local clock: it is compared
+    // against `created_at`, which the DDL fills with the server's `time::nano()`.
+    let run_start: i64 = db
+        .query("RETURN time::nano()")
+        .await
+        .ok()
+        .and_then(|mut r| r.take::<Option<i64>>(0).ok().flatten())
+        .unwrap_or(i64::MAX);
     let touched_edges: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
     let touched_vertices: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
@@ -372,7 +404,8 @@ async fn run_pipeline(
         }
     }
 
-    let printed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    // A counter, not a set: nothing per-match is retained for the run.
+    let printed = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     // `notify_one` stores a permit, so the signal is not lost if the poller
     // happens not to be waiting when shutdown is requested.
@@ -387,7 +420,7 @@ async fn run_pipeline(
         touched_edges.clone(),
         touched_vertices.clone(),
     );
-    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, pt, mp, show_time, te, tv));
+    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, mp, show_time, te, tv, pt));
 
     for h in handles {
         h.await.expect("Task failed");
@@ -401,16 +434,16 @@ async fn run_pipeline(
     // Drain any touched edges/vertices the poller didn't process on its
     // final tick (race: ingestion may finish between the last drain and
     // the should_stop check).
-    drain_and_match(
+    let tail = drain_and_match(
         db,
         &compilers,
         &touched_edges,
         &touched_vertices,
         &m,
         show_time,
-        &printed,
     )
     .await;
+    printed.fetch_add(tail, Ordering::Relaxed);
 
     // Advance checkpoint past all processed edges so catch_up only
     // scans the (near-empty) delta instead of every edge in the DB.
@@ -423,17 +456,18 @@ async fn run_pipeline(
         let _catch_up_results = c.catch_up(db).await.expect("Match check failed");
     }
 
-    // Collect all results and print any not already shown by the poller
-    let already_printed: HashSet<String> = printed.lock().unwrap().clone();
-    let mut results = Vec::new();
+    // The poller streamed everything this run produced. What it could not have
+    // seen is what already existed when the run started, so that — and only
+    // that — is what the final report adds. Selecting it by watermark means no
+    // record of individual matches has to be kept to tell the two apart.
+    let mut any_printed = printed.load(Ordering::Relaxed) > 0;
     for c in compilers.iter() {
-        results.extend(c.query_results(db).await.unwrap_or_default());
-    }
-    let mut any_printed = !already_printed.is_empty();
-    for row in &results {
-        let line = format_line(row, show_time);
-        if !already_printed.contains(&line) {
-            print_match(&m, &line);
+        for row in c
+            .query_results_before(db, Some(run_start))
+            .await
+            .unwrap_or_default()
+        {
+            print_match(&m, &format_line(&row, show_time));
             any_printed = true;
         }
     }
@@ -441,6 +475,11 @@ async fn run_pipeline(
         print_match(&m, "No matches found.");
     }
 
+    // The return value is the full result set, historical rows included.
+    let mut results = Vec::new();
+    for c in compilers.iter() {
+        results.extend(c.query_results(db).await.unwrap_or_default());
+    }
     results
 }
 

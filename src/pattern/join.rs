@@ -7,9 +7,13 @@ use surrealdb::engine::any::Any;
 use surrealdb::types::{RecordId, SurrealValue};
 
 impl PatternCompiler {
+    /// `before`, when set, restricts the join to edges that already existed at
+    /// that watermark — so the resulting matches are exactly the ones that
+    /// predate the current run.
     pub(crate) async fn collect_edge_rows(
         &self,
         db: &Surreal<Any>,
+        before: Option<i64>,
     ) -> Result<Vec<Vec<(RecordId, RecordId)>>, Box<dyn Error + Send + Sync>> {
         #[derive(SurrealValue)]
         struct EdgeRow {
@@ -18,11 +22,15 @@ impl PatternCompiler {
             out: RecordId,
         }
 
+        let where_clause = match before {
+            Some(w) => format!(" WHERE created_at < {w}"),
+            None => String::new(),
+        };
         let mut edge_rows = Vec::new();
         for ep in &self.edge_patterns {
             crate::metrics::record_query();
             let rows: Vec<EdgeRow> = db
-                .query(format!("SELECT in, out FROM {}", ep.edge))
+                .query(format!("SELECT in, out FROM {}{where_clause}", ep.edge))
                 .await?
                 .take(0)?;
             edge_rows.push(

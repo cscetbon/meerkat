@@ -40,9 +40,9 @@ impl PatternCompiler {
 
     /// Build the `[WHERE ...]` clause for an edge traversal, combining an optional
     /// edge filter with an optional completing-piece timestamp constraint.
-    /// `before_time` is a SurrealQL *expression* (e.g. `$__t`) rather than a
-    /// literal, so the trigger edge's `created_at` can be computed by a `LET`
-    /// in the same round trip instead of a preceding query.
+    /// `trigger_edge` is a SurrealQL *expression* naming the trigger edge
+    /// record (e.g. `$__e`) rather than a literal, so it can be computed by a
+    /// `LET` in the same round trip instead of a preceding query.
     ///
     /// The `IS NONE` guard preserves the previous behaviour: when the
     /// timestamp could not be determined, no timestamp constraint applies.
@@ -55,10 +55,14 @@ impl PatternCompiler {
     /// order, so exactly one edge of any tied set sees all the others — which
     /// is the same "report once, from the last-written edge" rule the strict
     /// comparison was implementing.
-    fn build_edge_where_clause(edge_filter: &Option<String>, before_time: Option<&str>) -> String {
-        let ts = before_time.map(|t| {
+    fn build_edge_where_clause(
+        edge_filter: &Option<String>,
+        trigger_edge: Option<&(String, String)>,
+    ) -> String {
+        let ts = trigger_edge.map(|(created_at, id)| {
             format!(
-                "({t} IS NONE OR created_at < {t} OR (created_at = {t} AND id < $__tid))"
+                "({created_at} IS NONE OR created_at < {created_at} \
+                 OR (created_at = {created_at} AND id < {id}))"
             )
         });
         match (edge_filter.as_deref(), ts) {
@@ -101,7 +105,6 @@ impl PatternCompiler {
     /// As [`check_edge`], but routes the traversal existence check through a
     /// [`Coalescer`] when one is supplied, so that concurrently-checked edges
     /// share a round trip. Behaviour is identical either way.
-    #[allow(clippy::too_many_arguments)]
     pub async fn check_edge_with(
         &self,
         db: &Surreal<Any>,
@@ -157,19 +160,26 @@ impl PatternCompiler {
             }
 
             // --- Completing-piece timestamp constraint ---
-            // Rather than fetching the trigger edge's created_at in its own
-            // round trip, bind it with a LET that rides along with each
-            // traversal query below.
-            let ts_let: Option<String> = if !skip_edge_staleness && edge_before_state.is_none() {
-                // EdgeTrigger with before_state=None → create
-                Some(format!(
-                    "LET $__t = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.created_at);\n\
-                     LET $__tid = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*.id)"
-                ))
-            } else {
-                // VertexTrigger or EdgeTrigger with update → no timestamp constraint
-                None
-            };
+            // The traversals below order candidates against the trigger edge's
+            // (created_at, id). Bind that pair with a LET that rides along in
+            // the same round trip rather than fetching it in its own.
+            //
+            // One traversal, not one per field: this statement runs on every
+            // touched edge, and it materializes every edge of `in_id` in that
+            // table before filtering down to one.
+            let (ts_parts, ts_let): (Option<(String, String)>, Option<String>) =
+                if !skip_edge_staleness && edge_before_state.is_none() {
+                    // EdgeTrigger with before_state=None → create
+                    (
+                        Some(("$__e.created_at".to_string(), "$__e.id".to_string())),
+                        Some(format!(
+                            "LET $__e = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*)"
+                        )),
+                    )
+                } else {
+                    // VertexTrigger or EdgeTrigger with update → no constraint
+                    (None, None)
+                };
 
             // --- Verify trigger edge passes its own edge filter (if any) ---
             // The staleness check only evaluates the OLD state against the filter.
@@ -209,7 +219,14 @@ impl PatternCompiler {
                 .collect();
 
             let matches = self
-                .check_remaining_db(db, coalescer, aliases, &remaining, ts_let.as_deref())
+                .check_remaining_db(
+                    db,
+                    coalescer,
+                    aliases,
+                    &remaining,
+                    ts_let.as_deref(),
+                    ts_parts.as_ref(),
+                )
                 .await?;
             for full_aliases in matches {
                 let alias_ids: HashMap<String, RecordId> = full_aliases
@@ -392,9 +409,11 @@ impl PatternCompiler {
     /// Recursively check remaining patterns using targeted DB queries.
     /// Aliases map alias names to SurrealQL record ID strings.
     ///
-    /// `before_time`: when `Some(T)`, applies `created_at < T` to every edge
-    /// traversal (completing piece check for creates). When `None`, queries
-    /// current state only (for updates and vertex triggers).
+    /// `ts_parts`: when `Some((created_at_expr, id_expr))`, orders every edge
+    /// traversal against the trigger edge (completing-piece check for creates).
+    /// When `None`, queries current state only (updates and vertex triggers).
+    /// `ts_let` is the statement that defines those expressions, if they need
+    /// one.
     fn check_remaining_db<'a>(
         &'a self,
         db: &'a Surreal<Any>,
@@ -402,6 +421,7 @@ impl PatternCompiler {
         aliases: HashMap<String, String>,
         remaining: &'a [usize],
         ts_let: Option<&'a str>,
+        ts_parts: Option<&'a (String, String)>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<HashMap<String, String>>, Box<dyn Error + Send + Sync>>>
@@ -452,8 +472,7 @@ impl PatternCompiler {
             let v2_val = v2_alias.and_then(|a| aliases.get(a));
 
             // Build the WHERE clause combining edge_filter and before_time
-            let ts_expr = ts_let.map(|_| "$__t");
-            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, ts_expr);
+            let where_clause = Self::build_edge_where_clause(&ep.edge_filter, ts_parts);
 
             // Map v1/v2 to SurrealDB in/out: Right → v1=in,v2=out; Left → v2=in,v1=out
             // In SurrealDB: RELATE A->edge->B stores in=A, out=B
@@ -498,7 +517,7 @@ impl PatternCompiler {
                     {
                         return Ok(vec![]);
                     }
-                    self.check_remaining_db(db, coalescer, aliases, &rest, ts_let)
+                    self.check_remaining_db(db, coalescer, aliases, &rest, ts_let, ts_parts)
                         .await
                 }
                 (Some(in_id), None) => {
@@ -527,7 +546,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let, ts_parts).await?);
                     }
                     Ok(all)
                 }
@@ -557,7 +576,7 @@ impl PatternCompiler {
                             ext.entry(a.to_string())
                                 .or_insert_with(|| id_str.to_string());
                         }
-                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
+                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let, ts_parts).await?);
                     }
                     Ok(all)
                 }

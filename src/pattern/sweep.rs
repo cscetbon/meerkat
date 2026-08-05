@@ -146,13 +146,36 @@ impl PatternCompiler {
         &self,
         db: &Surreal<Any>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        self.query_results_before(db, None).await
+    }
+
+    /// As [`query_results`], but when `before` is set returns only matches that
+    /// already existed at that watermark.
+    ///
+    /// This is how the final report avoids re-printing what the poller already
+    /// streamed, without remembering anything per match: every table a pattern
+    /// touches carries a `created_at` (see `compile()`), so "was this match
+    /// already there when the run started" is a query, not a set membership
+    /// test. `created_at` is READONLY and survives re-writes, so a pre-existing
+    /// match keeps its original timestamp even if its rows are touched again.
+    pub async fn query_results_before(
+        &self,
+        db: &Surreal<Any>,
+        before: Option<i64>,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        let ts_filter = before.map(|w| format!("created_at < {w}"));
+
         if !self.actions.is_empty() {
             let select = self.output_select_clause();
+            let where_clause = match &ts_filter {
+                Some(f) => format!(" WHERE {f}"),
+                None => String::new(),
+            };
             let mut all = Vec::new();
             for action in &self.actions {
                 crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db
-                    .query(format!("SELECT {select} FROM {}", action.edge))
+                    .query(format!("SELECT {select} FROM {}{where_clause}", action.edge))
                     .await?
                     .take(0)
                     .unwrap_or_default();
@@ -165,10 +188,16 @@ impl PatternCompiler {
         if self.edge_patterns.is_empty() && !self.vertex_patterns.is_empty() {
             let mut results = Vec::new();
             for vp in &self.vertex_patterns {
-                let query = if let Some(ref filter) = vp.filter {
-                    format!("SELECT * FROM {} WHERE {filter}", vp.table)
-                } else {
+                let conds: Vec<&str> = vp
+                    .filter
+                    .as_deref()
+                    .into_iter()
+                    .chain(ts_filter.as_deref())
+                    .collect();
+                let query = if conds.is_empty() {
                     format!("SELECT * FROM {}", vp.table)
+                } else {
+                    format!("SELECT * FROM {} WHERE {}", vp.table, conds.join(" AND "))
                 };
                 crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
@@ -184,7 +213,7 @@ impl PatternCompiler {
             return Ok(results);
         }
 
-        let edge_rows = self.collect_edge_rows(db).await?;
+        let edge_rows = self.collect_edge_rows(db, before).await?;
         let mut results = Vec::new();
         for aliases in self.find_all_matches(&edge_rows) {
             // Check vertex filters before including in results

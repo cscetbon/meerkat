@@ -2562,3 +2562,165 @@ async fn test_edges_sharing_created_at_still_match() {
         "a tie in created_at must still produce exactly one match"
     );
 }
+
+/// A match must be reported exactly once even if the identical edge is written
+/// again much later in the same process.
+///
+/// The suppression that matters happens at the source: the write path gives
+/// every edge a deterministic record ID derived from its endpoints
+/// (`get_action_content` in `graph/edges.rs`), so a re-write lands on the same
+/// record and `RETURN BEFORE` reports the prior state. `check_edge` sees a
+/// non-empty `before_state` and treats the edge as stale, so no match is
+/// produced at all — nothing downstream (the action table, the printed set)
+/// is relied on to hide it.
+///
+/// The test asserts the deterministic-ID precondition explicitly: if edge IDs
+/// ever become random, the re-write would look like a brand-new edge, this
+/// suppression would silently stop working, and this test must fail rather
+/// than quietly stop covering the case.
+#[tokio::test]
+async fn test_match_not_reported_again_when_same_edge_rewritten_later() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("test").await.unwrap();
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+
+    // Deterministic edge IDs, exactly as writer::build_statements emits them.
+    let relate_acted = "RELATE person:1->acted_in:[person:1, movie:1]->movie:1 \
+                        CONTENT {} RETURN BEFORE";
+    let relate_directed = "RELATE person:1->directed:[person:1, movie:1]->movie:1 \
+                           CONTENT {} RETURN BEFORE";
+
+    db.query(relate_acted).await.unwrap();
+    let mut r = db.query(relate_directed).await.unwrap();
+    let before: Option<serde_json::Value> = r.take(0).unwrap();
+    assert!(
+        before.is_none(),
+        "precondition: the first write of `directed` must have no before-state"
+    );
+
+    // The completing piece arrives → reported once.
+    let first = compiler
+        .check_edge(
+            &db,
+            "directed",
+            "person:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1, "the completing edge reports the match once");
+
+    // ...an hour later, the same rows are ingested again.
+    let mut r = db.query(relate_directed).await.unwrap();
+    let before_state: Option<serde_json::Value> = r.take(0).unwrap();
+    assert!(
+        before_state.is_some(),
+        "precondition: a re-write must land on the same record and see prior \
+         state — if edge IDs stop being deterministic this suppression breaks"
+    );
+
+    let second = compiler
+        .check_edge(
+            &db,
+            "directed",
+            "person:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state },
+        )
+        .await
+        .unwrap();
+    assert!(
+        second.is_empty(),
+        "a re-written edge is stale and must not report the match again, got {second:?}"
+    );
+
+    assert_eq!(
+        count_results(&db, "acted_and_directed").await,
+        1,
+        "and the action edge is not duplicated"
+    );
+}
+
+/// The final report separates "already there when the run started" from "found
+/// during this run" with a timestamp watermark rather than by remembering every
+/// match that was printed. This pins that behaviour, including the part that
+/// makes it safe to re-run: `created_at` is READONLY, so touching a
+/// pre-existing match again must not push it across the watermark and cause it
+/// to be reported a second time.
+#[tokio::test]
+async fn test_query_results_before_watermark_selects_only_preexisting() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("test").await.unwrap();
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    async fn nano(db: &Surreal<Any>) -> i64 {
+        db.query("RETURN time::nano()")
+            .await
+            .unwrap()
+            .take::<Option<i64>>(0)
+            .unwrap()
+            .unwrap()
+    }
+
+    // --- Run 1: Clint acts in and directs Unforgiven ---
+    db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+    db.query("RELATE person:1->acted_in:[person:1, movie:1]->movie:1").await.unwrap();
+    db.query("RELATE person:1->directed:[person:1, movie:1]->movie:1").await.unwrap();
+    compiler.catch_up(&db).await.unwrap();
+    assert_eq!(compiler.query_results(&db).await.unwrap().len(), 1);
+
+    // --- A second run starts here ---
+    let run_start = nano(&db).await;
+
+    // --- Run 2: Greta acts in and directs Lady Bird ---
+    db.query("CREATE person:2 SET name = 'Greta'").await.unwrap();
+    db.query("CREATE movie:2 SET title = 'Lady Bird'").await.unwrap();
+    db.query("RELATE person:2->acted_in:[person:2, movie:2]->movie:2").await.unwrap();
+    db.query("RELATE person:2->directed:[person:2, movie:2]->movie:2").await.unwrap();
+    // ...and run 1's rows are re-ingested unchanged, as a repeat run would do.
+    db.query("RELATE person:1->acted_in:[person:1, movie:1]->movie:1").await.unwrap();
+    compiler.catch_up(&db).await.unwrap();
+
+    let all = compiler.query_results(&db).await.unwrap();
+    assert_eq!(all.len(), 2, "both matches exist overall");
+
+    let preexisting = compiler
+        .query_results_before(&db, Some(run_start))
+        .await
+        .unwrap();
+    assert_eq!(
+        preexisting.len(),
+        1,
+        "only Clint's match predates run 2's start, got {preexisting:?}"
+    );
+    assert_eq!(preexisting[0]["person"], "Clint");
+    assert_eq!(
+        preexisting[0]["movie"], "Unforgiven",
+        "re-touching a pre-existing match must not reset its created_at"
+    );
+}
