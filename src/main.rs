@@ -435,16 +435,10 @@ async fn run_pipeline(
     .await;
     printed.fetch_add(tail, Ordering::Relaxed);
 
-    // Advance checkpoint past all processed edges so catch_up only
-    // scans the (near-empty) delta instead of every edge in the DB.
-    for c in compilers.iter() {
-        let _ = c.advance_checkpoint(db).await;
-    }
-
-    // Final safety-net sweep: catches anything truly missed (should be near-zero work).
-    for c in compilers.iter() {
-        let _catch_up_results = c.catch_up(db).await.expect("Match check failed");
-    }
+    // No shutdown checkpoint/catch_up sweep here: nothing writes after the
+    // tail drain above, so a catch_up run would always scan zero rows. The
+    // tail drain plus the created_at-watermark report below already cover
+    // everything a sweep could find.
 
     // The poller already streamed everything from this run; the final report
     // adds only what existed before it started, selected by watermark.

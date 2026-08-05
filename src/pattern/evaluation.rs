@@ -13,8 +13,18 @@ impl PatternCompiler {
     pub(crate) async fn check_vertex_filters(
         &self,
         db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
         aliases: &HashMap<String, RecordId>,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        // Gather every filtered endpoint's query up front. Each is kept as its
+        // own `RETURN <id>[WHERE ...]` statement (not folded into one combined
+        // expression: a failing `[WHERE ...]` filter yields SurrealDB's NONE,
+        // which a `[a, b, ...]` array literal silently drops rather than
+        // keeping as a positional null — probed against SurrealDB 3.0.5 and
+        // confirmed unusable for this). Instead, when a coalescer is present,
+        // issue them concurrently so the coalescer's own batching (see
+        // `coalesce.rs`) lands them in one round trip.
+        let mut queries = Vec::new();
         for ep in &self.edge_patterns {
             for (filter, alias) in [
                 (&ep.v1_filter, ep.v1_alias_info.alias.as_deref()),
@@ -26,16 +36,32 @@ impl PatternCompiler {
                 let Some(v_id) = aliases.get(alias) else {
                     continue;
                 };
-                let v_id_sql = v_id.to_sql();
-                let query = format!("RETURN {v_id_sql}[WHERE {filter}]");
-                crate::metrics::record_query();
-                let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                if is_absent_or_null(&result) {
-                    return Ok(false);
-                }
+                queries.push(format!("RETURN {}[WHERE {filter}]", v_id.to_sql()));
             }
         }
-        Ok(true)
+        if queries.is_empty() {
+            return Ok(true);
+        }
+
+        match coalescer {
+            Some(c) => {
+                let futs = queries
+                    .into_iter()
+                    .map(|query| c.query(vec![query], 0, Take::Single));
+                let results = futures::future::join_all(futs).await;
+                Ok(results.iter().all(|v| !v.is_null()))
+            }
+            None => {
+                for query in queries {
+                    crate::metrics::record_query();
+                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
+                    if is_absent_or_null(&result) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
     }
 
     /// Build the `[WHERE ...]` clause for an edge traversal: an optional edge
@@ -87,6 +113,40 @@ impl PatternCompiler {
         }
     }
 
+    /// Run a single `RETURN <bool expr>` statement through the coalescer if
+    /// supplied, else directly, and interpret the result as a bool (false on
+    /// absence/failure — mirrors the old `Option<Value>` -> `as_bool()` ->
+    /// `unwrap_or(false)` chain every call site used to repeat).
+    async fn eval_bool_query(
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        query: String,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let value: serde_json::Value = match coalescer {
+            Some(c) => c.query(vec![query], 0, Take::Single).await,
+            None => {
+                crate::metrics::record_query();
+                let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
+                result.unwrap_or(serde_json::Value::Null)
+            }
+        };
+        Ok(value.as_bool().unwrap_or(false))
+    }
+
+    /// Whether `old` (a captured before-state) already satisfied `filter` —
+    /// the "was this already matching before this write?" staleness check,
+    /// shared by the edge-update, vertex-only, and vertex-filtered-edge paths.
+    async fn old_passes_filter(
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        old: &serde_json::Value,
+        filter: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let old_json = serde_json::to_string(old)?;
+        let query = format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
+        Self::eval_bool_query(db, coalescer, query).await
+    }
+
     /// Check whether a single new/updated edge completes any pattern, via
     /// targeted queries rather than a full table scan. Returns one output
     /// value per match found.
@@ -122,46 +182,38 @@ impl PatternCompiler {
                 continue;
             }
 
-            // Extract before_state and determine if we skip the edge staleness check
-            let (skip_edge_staleness, edge_before_state) = match &trigger {
-                TriggerContext::EdgeTrigger { before_state } => (false, before_state.clone()),
-                TriggerContext::VertexTrigger => (true, None),
-            };
-
             // --- Staleness check for edge updates (skipped for VertexTrigger) ---
-            if !skip_edge_staleness {
-                if let Some(ref old) = edge_before_state {
-                    if ep.edge_filter.is_none() {
-                        // No filter: edge already existed with correct endpoints → STALE
-                        debug!(
-                            "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, no filter)"
-                        );
-                        continue;
-                    }
-                    // Has filter: evaluate old state against filter using SurrealDB
-                    let filter = ep.edge_filter.as_ref().unwrap();
-                    let old_json = serde_json::to_string(old)?;
-                    let query =
-                        format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
-                    crate::metrics::record_query();
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
-                    if old_passed {
-                        debug!(
-                            "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, old passed filter)"
-                        );
-                        continue;
-                    }
+            if let TriggerContext::EdgeTrigger {
+                before_state: Some(old),
+            } = &trigger
+            {
+                if ep.edge_filter.is_none() {
+                    // No filter: edge already existed with correct endpoints → STALE
                     debug!(
-                        "check_edge: edge {edge_table} {in_id}->{out_id} NEW (update, old did NOT pass filter)"
+                        "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, no filter)"
                     );
+                    continue;
                 }
+                // Has filter: evaluate old state against filter using SurrealDB
+                let filter = ep.edge_filter.as_ref().unwrap();
+                if Self::old_passes_filter(db, coalescer, old, filter).await? {
+                    debug!(
+                        "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, old passed filter)"
+                    );
+                    continue;
+                }
+                debug!(
+                    "check_edge: edge {edge_table} {in_id}->{out_id} NEW (update, old did NOT pass filter)"
+                );
             }
 
             // On a create, bind the trigger edge as $__e so the traversals
             // below can order against it in the same round trip. Runs on
             // every touched edge, so this is one traversal, not one per field.
-            let is_create = !skip_edge_staleness && edge_before_state.is_none();
+            let is_create = matches!(
+                &trigger,
+                TriggerContext::EdgeTrigger { before_state: None }
+            );
             let ts_let: Option<String> = is_create.then(|| {
                 format!("LET $__e = array::first({in_id}->{edge_table}[WHERE out = {out_id}].*)")
             });
@@ -173,10 +225,7 @@ impl PatternCompiler {
                 let filter_query = format!(
                     "RETURN array::len({in_id}->{edge_table}[WHERE out = {out_id} AND {filter}]) > 0"
                 );
-                crate::metrics::record_query();
-                let filter_result: Option<serde_json::Value> =
-                    db.query(&filter_query).await?.take(0)?;
-                let passes = filter_result.and_then(|v| v.as_bool()).unwrap_or(false);
+                let passes = Self::eval_bool_query(db, coalescer, filter_query).await?;
                 if !passes {
                     debug!(
                         "check_edge: trigger edge {edge_table} {in_id}->{out_id} does not pass edge filter: {filter}"
@@ -263,13 +312,7 @@ impl PatternCompiler {
             // Staleness check: if old state already passed the filter → STALE
             if let Some(ref old) = before_state {
                 if let Some(ref filter) = vp.filter {
-                    let old_json = serde_json::to_string(old)?;
-                    let query =
-                        format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
-                    crate::metrics::record_query();
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
-                    if old_passed {
+                    if Self::old_passes_filter(db, coalescer, old, filter).await? {
                         debug!(
                             "check_vertex: vertex-only pattern {vertex_id} STALE (old passed filter)"
                         );
@@ -334,13 +377,7 @@ impl PatternCompiler {
 
                 let mut all_stale = true;
                 for filter in &filters_to_check {
-                    let old_json = serde_json::to_string(old)?;
-                    let query =
-                        format!("RETURN array::len(SELECT * FROM [{old_json}] WHERE {filter}) > 0");
-                    crate::metrics::record_query();
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    let old_passed = result.and_then(|v| v.as_bool()).unwrap_or(false);
-                    if !old_passed {
+                    if !Self::old_passes_filter(db, coalescer, old, filter).await? {
                         all_stale = false;
                         break;
                     }
@@ -356,22 +393,15 @@ impl PatternCompiler {
             // Find connected edges via traversals (Rule 4), both directions
             // relative to this vertex.
             let edge = &ep.edge;
-            let mut edge_records = Self::run_traversal(
+            let edge_records = Self::run_traversal(
                 db,
                 coalescer,
-                vec![format!("RETURN {vertex_id}->{edge}.*")],
+                vec![format!(
+                    "RETURN array::concat({vertex_id}->{edge}.*, {vertex_id}<-{edge}.*)"
+                )],
                 0,
             )
             .await?;
-            edge_records.extend(
-                Self::run_traversal(
-                    db,
-                    coalescer,
-                    vec![format!("RETURN {vertex_id}<-{edge}.*")],
-                    0,
-                )
-                .await?,
-            );
 
             // Re-evaluate each connected edge as if it had just been written.
             for edge_rec in &edge_records {
@@ -432,7 +462,7 @@ impl PatternCompiler {
                     .iter()
                     .map(|(a, s)| (a.clone(), parse_record_id(s)))
                     .collect();
-                if !self.check_vertex_filters(db, &alias_ids).await? {
+                if !self.check_vertex_filters(db, coalescer, &alias_ids).await? {
                     return Ok(vec![]);
                 }
                 return Ok(vec![aliases]);
@@ -500,47 +530,34 @@ impl PatternCompiler {
                     self.check_remaining_db(db, coalescer, aliases, &rest, ts_let)
                         .await
                 }
-                (Some(in_id), None) => {
-                    // in known, out unknown: traverse forward (Rule 2)
-                    let query = format!(
-                        "RETURN {in_id}->{edge}{where_clause}->{out_table}",
-                        edge = ep.edge,
-                    );
+                (Some(_), None) | (None, Some(_)) => {
+                    // Exactly one endpoint known: traverse toward the unknown
+                    // one (Rule 2), forward or backward depending on which.
+                    let (query, unknown_alias) = match (in_val, out_val) {
+                        (Some(in_id), None) => (
+                            format!(
+                                "RETURN {in_id}->{edge}{where_clause}->{out_table}",
+                                edge = ep.edge,
+                            ),
+                            match ep.direction {
+                                Direction::Right => v2_alias,
+                                Direction::Left => v1_alias,
+                            },
+                        ),
+                        (None, Some(out_id)) => (
+                            format!(
+                                "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
+                                edge = ep.edge,
+                            ),
+                            match ep.direction {
+                                Direction::Right => v1_alias,
+                                Direction::Left => v2_alias,
+                            },
+                        ),
+                        _ => unreachable!("outer match guarantees exactly one side is known"),
+                    };
                     let (stmts, idx) = Self::with_ts_let(ts_let, query);
                     let nodes = Self::run_traversal(db, coalescer, stmts, idx).await?;
-                    let unknown_alias = match ep.direction {
-                        Direction::Right => v2_alias,
-                        Direction::Left => v1_alias,
-                    };
-                    let mut all = Vec::new();
-                    for val in &nodes {
-                        let Some(id_str) = val.as_str() else { continue };
-                        if unknown_alias
-                            .is_some_and(|a| aliases.get(a).is_some_and(|k| k != id_str))
-                        {
-                            continue;
-                        }
-                        let mut ext = aliases.clone();
-                        if let Some(a) = unknown_alias {
-                            ext.entry(a.to_string())
-                                .or_insert_with(|| id_str.to_string());
-                        }
-                        all.extend(self.check_remaining_db(db, coalescer, ext, &rest, ts_let).await?);
-                    }
-                    Ok(all)
-                }
-                (None, Some(out_id)) => {
-                    // out known, in unknown: traverse backward (Rule 2)
-                    let query = format!(
-                        "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
-                        edge = ep.edge,
-                    );
-                    let (stmts, idx) = Self::with_ts_let(ts_let, query);
-                    let nodes = Self::run_traversal(db, coalescer, stmts, idx).await?;
-                    let unknown_alias = match ep.direction {
-                        Direction::Right => v1_alias,
-                        Direction::Left => v2_alias,
-                    };
                     let mut all = Vec::new();
                     for val in &nodes {
                         let Some(id_str) = val.as_str() else { continue };

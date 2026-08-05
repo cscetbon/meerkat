@@ -211,7 +211,7 @@ impl PatternCompiler {
         let mut results = Vec::new();
         for aliases in self.find_all_matches(&edge_rows) {
             // Check vertex filters before including in results
-            if !self.check_vertex_filters(db, &aliases).await? {
+            if !self.check_vertex_filters(db, None, &aliases).await? {
                 continue;
             }
             results.push(self.fetch_match_output(db, &aliases).await?);
