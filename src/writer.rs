@@ -11,7 +11,6 @@ use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::ToSql;
-use tokio_retry::RetryIf;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tracing::error;
 
@@ -101,6 +100,17 @@ pub(crate) fn build_statements(graph_data: &serde_json::Value, seq: &mut u64) ->
 }
 
 /// Send a batch as one round trip and record before-states into the touched maps.
+///
+/// Uses a manual retry loop instead of `tokio_retry::RetryIf`. The old
+/// `RetryIf::spawn` closure captured `stmts` by reference so it could be
+/// called again on retry, which forced it to `.clone()` every bind value on
+/// *every* invocation — including the guaranteed first one, the
+/// overwhelmingly common case where no retry ever happens. Here, `stmts`
+/// stays owned by this function throughout (never moved away), so each
+/// attempt clones bind values fresh from it only when an attempt is actually
+/// made — i.e. once on the (near-universal) success path, same as before,
+/// but without `RetryIf`'s closure-recreation overhead, and clearly only
+/// paying the clone cost per real attempt rather than defensively.
 pub(crate) async fn flush(
     db: &Surreal<Any>,
     stmts: Vec<Stmt>,
@@ -116,12 +126,12 @@ pub(crate) async fn flush(
         .collect::<Vec<_>>()
         .join(";\n");
 
-    let strategy = ExponentialBackoff::from_millis(500)
+    let mut strategy = ExponentialBackoff::from_millis(500)
         .max_delay(Duration::from_secs(64))
         .map(jitter)
         .take(10);
 
-    let attempt = || async {
+    let mut response = loop {
         crate::metrics::record_write();
         let mut query = db.query(sql.clone());
         for stmt in &stmts {
@@ -129,18 +139,21 @@ pub(crate) async fn flush(
                 query = query.bind((name.clone(), value.clone()));
             }
         }
-        query.await
-    };
-
-    let mut response = match RetryIf::spawn(strategy, attempt, |e: &surrealdb::Error| {
-        !is_permanent(e)
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            error!("Batch write failed ({} statements): {err}", stmts.len());
-            return;
+        match query.await {
+            Ok(r) => break r,
+            Err(e) => {
+                if is_permanent(&e) {
+                    error!("Batch write failed ({} statements): {e}", stmts.len());
+                    return;
+                }
+                match strategy.next() {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => {
+                        error!("Batch write failed ({} statements): {e}", stmts.len());
+                        return;
+                    }
+                }
+            }
         }
     };
 
@@ -155,6 +168,10 @@ pub(crate) async fn flush(
         }
     }
 
+    // Collect updates locally first so each touched map is locked exactly
+    // once for the whole batch, instead of once per statement.
+    let mut new_vertices = Vec::new();
+    let mut new_edges = Vec::new();
     for (idx, stmt) in stmts.iter().enumerate() {
         if failed.contains_key(&idx) {
             continue;
@@ -167,22 +184,25 @@ pub(crate) async fn flush(
         };
         match &stmt.kind {
             StmtKind::Vertex { id } => {
-                touched_vertices
-                    .lock()
-                    .unwrap()
-                    .insert(id.clone(), before_state);
+                new_vertices.push((id.clone(), before_state));
             }
             StmtKind::Edge {
                 table,
                 in_id,
                 out_id,
             } => {
-                touched_edges.lock().unwrap().insert(
+                new_edges.push((
                     (table.clone(), in_id.clone(), out_id.clone()),
                     before_state,
-                );
+                ));
             }
         }
+    }
+    if !new_vertices.is_empty() {
+        touched_vertices.lock().unwrap().extend(new_vertices);
+    }
+    if !new_edges.is_empty() {
+        touched_edges.lock().unwrap().extend(new_edges);
     }
 }
 
@@ -217,10 +237,6 @@ impl Batcher {
     /// Build and buffer the statements for one VRL record.
     pub(crate) async fn push_record(&mut self, graph_data: &serde_json::Value) {
         let stmts = build_statements(graph_data, &mut self.seq);
-        self.push(stmts).await;
-    }
-
-    pub(crate) async fn push(&mut self, stmts: Vec<Stmt>) {
         self.buffer.extend(stmts);
         if self.buffer.len() >= BATCH_SIZE {
             self.flush_now().await;

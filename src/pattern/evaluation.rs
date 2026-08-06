@@ -341,7 +341,7 @@ impl PatternCompiler {
             // Vertex matches — build alias map and fetch output
             let mut aliases = HashMap::new();
             aliases.insert(vp.alias.clone(), parse_record_id(vertex_id));
-            results.push(self.fetch_match_output(db, &aliases).await?);
+            results.push(self.apply_action_and_fetch_output(db, coalescer, &aliases).await?);
             debug!(
                 "check_vertex: vertex-only match for {vertex_id} alias={}",
                 vp.alias

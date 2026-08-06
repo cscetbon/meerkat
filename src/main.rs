@@ -7,7 +7,7 @@ use pattern::compiler::{PatternCompiler, TriggerContext};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -83,21 +83,36 @@ async fn scrape_source_data(
     }
 }
 
+/// Parsed once instead of on every call — `parse_from_rfc3339` on a fixed
+/// literal is otherwise redone ~120K times/run for no reason.
+static SYNTHETIC_TIMESTAMP_BASE: LazyLock<chrono::DateTime<chrono::Utc>> = LazyLock::new(|| {
+    chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+        .unwrap()
+        .into()
+});
+
+/// FNV-1a hash of each distinct source path is cached — every record from the
+/// same CSV file re-hashes the identical string otherwise, ~120K times/run
+/// for only a handful of distinct paths.
+static SOURCE_HASH_CACHE: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
-    let base: chrono::DateTime<chrono::Utc> =
-        chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
-            .unwrap()
-            .into();
     let meta = content.get("_meerkat_meta");
     let source = meta
         .and_then(|m| m.get("source"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    // FNV-1a 64-bit hash for a per-file time offset
-    let hash = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    });
+    let hash = {
+        let mut cache = SOURCE_HASH_CACHE.lock().unwrap();
+        *cache.entry(source.to_string()).or_insert_with(|| {
+            // FNV-1a 64-bit hash for a per-file time offset
+            source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ b as u64).wrapping_mul(0x100000001b3)
+            })
+        })
+    };
 
     let csv = meta.and_then(|m| m.get("csv"));
     let row_millis = csv
@@ -106,27 +121,33 @@ fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::
         .unwrap_or(0)
         % 86_400_000;
 
-    base + chrono::Duration::seconds((hash % 86_400) as i64)
+    *SYNTHETIC_TIMESTAMP_BASE
+        + chrono::Duration::seconds((hash % 86_400) as i64)
         + chrono::Duration::milliseconds(row_millis as i64)
 }
 
 /// Ensures `content` has a normalized RFC3339 `timestamp` field.
 pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
-    let fallback = synthetic_timestamp(content);
+    let parsed = match content.get("timestamp") {
+        Some(serde_json::Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&chrono::Utc)),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
+        _ => None,
+    };
+    // Computed lazily: the common case (an existing valid timestamp) never
+    // needs the synthetic fallback (and its hash-cache lookup) at all.
+    let timestamp = match parsed {
+        Some(ts) => ts,
+        None => synthetic_timestamp(content),
+    };
     if let serde_json::Value::Object(ref mut map) = *content {
-        let parsed = match map.get("timestamp") {
-            Some(serde_json::Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
-                .ok()
-                .map(|dt| dt.with_timezone(&chrono::Utc)),
-            Some(serde_json::Value::Number(n)) => n
-                .as_i64()
-                .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
-            _ => None,
-        };
-        map.insert(
-            "timestamp".to_string(),
-            parsed.unwrap_or(fallback).to_rfc3339().into(),
-        );
+        map.insert("timestamp".to_string(), timestamp.to_rfc3339().into());
+        // `_meerkat_meta` (including the full source path) is only needed to
+        // derive the synthetic timestamp above — never persist it to the DB.
+        map.remove("_meerkat_meta");
     }
 }
 

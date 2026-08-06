@@ -8,19 +8,19 @@ use crate::coalesce::{Coalescer, Take};
 
 impl PatternCompiler {
     /// Build the `RETURN` object for a match: `{ alias: value, ... }` when
-    /// there's no output projection, else the compiled `CONTENT` object.
-    pub(crate) fn build_return_obj(alias_map: &HashMap<String, String>, content: &str) -> String {
-        if content.is_empty() {
-            format!(
+    /// there's no output projection (`content` is `None`), else the compiled
+    /// output object (a bare `{ ... }` expression, no `CONTENT` keyword).
+    pub(crate) fn build_return_obj(alias_map: &HashMap<String, String>, content: Option<&str>) -> String {
+        match content {
+            None => format!(
                 "{{ {} }}",
                 alias_map
                     .iter()
                     .map(|(a, v)| format!("{a}: {v}"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
-        } else {
-            content.strip_prefix(" CONTENT ").unwrap_or("{}").to_string()
+            ),
+            Some(obj) => obj.to_string(),
         }
     }
 
@@ -42,6 +42,10 @@ impl PatternCompiler {
             .collect();
 
         let (content_lets, content) = self.compile_content(&alias_map);
+        let content_clause = match &content {
+            Some(obj) => format!(" CONTENT {obj}"),
+            None => String::new(),
+        };
 
         let mut stmts = content_lets;
         for action in &self.actions {
@@ -52,12 +56,12 @@ impl PatternCompiler {
                 .get(&action.to_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
             stmts.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content}",
+                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content_clause}",
                 edge = action.edge,
             ));
         }
 
-        let return_obj = Self::build_return_obj(&alias_map, &content);
+        let return_obj = Self::build_return_obj(&alias_map, content.as_deref());
         stmts.push(format!("RETURN {return_obj}"));
         let return_idx = stmts.len() - 1;
 
@@ -99,12 +103,15 @@ impl PatternCompiler {
             .collect()
     }
 
+    /// Returns the `LET` statements needed to fetch output fields, plus the
+    /// bare output object expression (`{ field: value, ... }`, no `CONTENT`
+    /// keyword) — or `None` when there's no output projection at all.
     pub(crate) fn compile_content(
         &self,
         alias_map: &HashMap<String, String>,
-    ) -> (Vec<String>, String) {
+    ) -> (Vec<String>, Option<String>) {
         if self.outputs.is_empty() {
-            return (vec![], String::new());
+            return (vec![], None);
         }
 
         let mut let_lines = Vec::new();
@@ -144,7 +151,7 @@ impl PatternCompiler {
 
         (
             let_lines,
-            format!(" CONTENT {{ {} }}", content_fields.join(", ")),
+            Some(format!("{{ {} }}", content_fields.join(", "))),
         )
     }
 }

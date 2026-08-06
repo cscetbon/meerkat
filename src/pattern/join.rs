@@ -22,10 +22,7 @@ impl PatternCompiler {
             out: RecordId,
         }
 
-        let where_clause = match before {
-            Some(w) => format!(" WHERE created_at < {w}"),
-            None => String::new(),
-        };
+        let where_clause = Self::where_clause(Self::watermark_predicate(before).as_deref());
         let mut edge_rows = Vec::new();
         for ep in &self.edge_patterns {
             crate::metrics::record_query();
@@ -43,32 +40,6 @@ impl PatternCompiler {
             );
         }
         Ok(edge_rows)
-    }
-
-    pub(crate) async fn fetch_match_output(
-        &self,
-        db: &Surreal<Any>,
-        alias_values: &HashMap<String, RecordId>,
-    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-        let alias_map: HashMap<_, _> = alias_values
-            .keys()
-            .map(|a| (a.clone(), format!("$alias_{a}")))
-            .collect();
-
-        let (content_lets, content) = self.compile_content(&alias_map);
-        let return_obj = Self::build_return_obj(&alias_map, &content);
-
-        let mut stmts = content_lets;
-        stmts.push(format!("RETURN {return_obj}"));
-        let return_idx = stmts.len() - 1;
-
-        crate::metrics::record_query();
-        let mut query = db.query(stmts.join(";\n"));
-        for (alias, id) in alias_values {
-            query = query.bind((format!("alias_{alias}"), id.clone()));
-        }
-        let row: Option<serde_json::Value> = query.await?.take(return_idx)?;
-        Ok(row.unwrap_or(serde_json::Value::Null))
     }
 
     /// Build HashMap indexes keyed by v1 for O(1) join lookups.

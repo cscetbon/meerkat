@@ -8,6 +8,22 @@ use surrealdb::engine::any::Any;
 use tracing::debug;
 
 impl PatternCompiler {
+    /// Bare `created_at < w` predicate for the final-report watermark, or
+    /// `None` when there's no watermark. Shared by every site that needs to
+    /// restrict a query to rows that predate a given timestamp.
+    pub(crate) fn watermark_predicate(before: Option<i64>) -> Option<String> {
+        before.map(|w| format!("created_at < {w}"))
+    }
+
+    /// Render `predicate` as a standalone `WHERE` clause (leading space,
+    /// keyword included), or an empty string when there's no predicate.
+    pub(crate) fn where_clause(predicate: Option<&str>) -> String {
+        match predicate {
+            Some(p) => format!(" WHERE {p}"),
+            None => String::new(),
+        }
+    }
+
     /// Load the per-pattern checkpoint from the database.
     /// Returns `None` on first run, for a new pattern, or if the table doesn't exist yet.
     async fn load_checkpoint(&self, db: &Surreal<Any>) -> Result<Option<i64>, Box<dyn Error + Send + Sync>> {
@@ -157,14 +173,11 @@ impl PatternCompiler {
         db: &Surreal<Any>,
         before: Option<i64>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
-        let ts_filter = before.map(|w| format!("created_at < {w}"));
+        let ts_filter = Self::watermark_predicate(before);
 
         if !self.actions.is_empty() {
             let select = self.output_select_clause();
-            let where_clause = match &ts_filter {
-                Some(f) => format!(" WHERE {f}"),
-                None => String::new(),
-            };
+            let where_clause = Self::where_clause(ts_filter.as_deref());
             let mut all = Vec::new();
             for action in &self.actions {
                 crate::metrics::record_query();
@@ -201,7 +214,7 @@ impl PatternCompiler {
                     };
                     let mut aliases = HashMap::new();
                     aliases.insert(vp.alias.clone(), parse_record_id(&vertex_id_str));
-                    results.push(self.fetch_match_output(db, &aliases).await?);
+                    results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);
                 }
             }
             return Ok(results);
@@ -214,7 +227,7 @@ impl PatternCompiler {
             if !self.check_vertex_filters(db, None, &aliases).await? {
                 continue;
             }
-            results.push(self.fetch_match_output(db, &aliases).await?);
+            results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);
         }
         Ok(results)
     }
