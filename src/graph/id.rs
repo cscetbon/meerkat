@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use tracing::debug;
 use vrl::{compiler::expression::Expr, prelude::*};
 
@@ -58,7 +59,10 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
         "[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}",
         label, record_ids_values
     );
-    Ok(Value::from(serde_json::json!({ label: record_ids_values })))
+    Ok(Value::Object(BTreeMap::from([(
+        KeyString::from(label),
+        record_ids_values,
+    )])))
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,10 +1,16 @@
-use crate::graph::utils::remove_sub_objects;
+use crate::graph::utils::{append_to_array, remove_sub_objects};
 use expression::Target;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use tracing::debug;
 use vrl::{
     path::{OwnedTargetPath, OwnedValuePath},
     prelude::*,
 };
+
+static VERTICES_PATH: LazyLock<OwnedTargetPath> = LazyLock::new(|| {
+    OwnedTargetPath::event("._meerkat_.vertices".parse::<OwnedValuePath>().unwrap())
+});
 
 fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
     debug!("[VRL] create_vertex: \n\tpath: {:?}", path);
@@ -30,19 +36,12 @@ fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
                 .clone();
             let content = remove_sub_objects(map);
 
-            let vertex = serde_json::json!({
-                "id": id,
-                "content": content,
-            });
+            let vertex = Value::Object(BTreeMap::from([
+                (KeyString::from("id"), id),
+                (KeyString::from("content"), Value::Object(content)),
+            ]));
 
-            let target = ctx.target_mut();
-            let meerkat_path =
-                OwnedTargetPath::event("._meerkat_.vertices".parse::<OwnedValuePath>().unwrap());
-            if let Some(Value::Array(arr)) = target.target_get_mut(&meerkat_path)? {
-                arr.push(Value::from(vertex));
-                return Ok(Value::Null);
-            }
-            target.target_insert(&meerkat_path, Value::Array(vec![Value::from(vertex)]))?;
+            append_to_array(ctx.target_mut(), &VERTICES_PATH, vec![vertex])?;
             return Ok(Value::Null);
         }
         return Err("vertex must be an object".into());
