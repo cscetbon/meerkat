@@ -189,8 +189,13 @@ fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     }
 }
 
-fn format_line(value: &serde_json::Value, show_time: bool) -> String {
-    if show_time {
+/// Whether to prefix printed match lines with a wall-clock timestamp, based
+/// on `RUST_LOG`'s presence. Read once (via `RUST_LOG`) for the process's
+/// lifetime rather than threaded as a parameter through every call site.
+static SHOW_TIME: LazyLock<bool> = LazyLock::new(|| std::env::var("RUST_LOG").is_ok());
+
+fn format_line(value: &serde_json::Value) -> String {
+    if *SHOW_TIME {
         format!("[{}] {value}", chrono::Utc::now().format("%H:%M:%S%.3f"))
     } else {
         value.to_string()
@@ -207,11 +212,14 @@ fn print_match(mp: &MultiProgress, line: &str) {
 
 /// Cap on pattern checks in flight within one drain — without it, a drain
 /// opens a future per touched edge (tens of thousands on a real file).
-const CHECKS_IN_FLIGHT: usize = 1024;
+/// `pub(crate)` so `pattern::sweep`'s checkpoint sweep can bound its own
+/// (potentially much larger, first-run) fan-out against the same limit
+/// instead of duplicating the value.
+pub(crate) const CHECKS_IN_FLIGHT: usize = 1024;
 
 /// Run checks through a bounded `buffer_unordered`, printing each match as
 /// its own check completes. Returns the count printed, in completion order.
-async fn run_checks<F>(checks: Vec<F>, mp: &MultiProgress, show_time: bool) -> usize
+async fn run_checks<F>(checks: Vec<F>, mp: &MultiProgress) -> usize
 where
     F: std::future::Future<Output = Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>>,
 {
@@ -223,14 +231,16 @@ where
     while let Some(outcome) = futures::StreamExt::next(&mut stream).await {
         for row in outcome.into_iter().flatten() {
             printed += 1;
-            print_match(mp, &format_line(&row, show_time));
+            print_match(mp, &format_line(&row));
         }
     }
     printed
 }
 
 /// Drain `touched_edges`/`touched_vertices`, running the (entry, compiler)
-/// checks concurrently through `coalescer`, printing each match as it completes.
+/// checks concurrently through `coalescer` in one shared stream — edge and
+/// vertex checks share the same `buffer_unordered` window rather than running
+/// as two sequential phases — printing each match as it completes.
 async fn drain_and_match(
     db: &Surreal<Any>,
     compilers: &[PatternCompiler],
@@ -238,50 +248,77 @@ async fn drain_and_match(
     touched_vertices: &TouchedVertexMap,
     coalescer: &coalesce::Coalescer,
     mp: &MultiProgress,
-    show_time: bool,
 ) -> usize {
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
+
+    type Check<'a> =
+        BoxFuture<'a, Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>>;
+
     let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
-    let mut edge_checks = Vec::with_capacity(edge_entries.len() * compilers.len());
+    let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
+    let mut checks: Vec<Check<'_>> =
+        Vec::with_capacity((edge_entries.len() + vertex_entries.len()) * compilers.len());
+
     for ((table, in_id, out_id), before_state) in &edge_entries {
         let trigger = TriggerContext::EdgeTrigger {
             before_state: before_state.clone(),
         };
         for c in compilers {
-            edge_checks.push(c.check_edge_with(
-                db,
-                Some(coalescer),
-                table,
-                in_id,
-                out_id,
-                trigger.clone(),
-            ));
+            checks.push(
+                c.check_edge_with(db, Some(coalescer), table, in_id, out_id, trigger.clone())
+                    .boxed(),
+            );
         }
     }
 
-    let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
-    let mut vertex_checks = Vec::with_capacity(vertex_entries.len() * compilers.len());
     for (vertex_id, before_state) in &vertex_entries {
         for c in compilers {
-            vertex_checks.push(c.check_vertex_with(db, Some(coalescer), vertex_id, before_state.clone()));
+            checks.push(
+                c.check_vertex_with(db, Some(coalescer), vertex_id, before_state.clone())
+                    .boxed(),
+            );
         }
     }
 
-    run_checks(edge_checks, mp, show_time).await + run_checks(vertex_checks, mp, show_time).await
+    run_checks(checks, mp).await
+}
+
+/// Bundles everything a match-run needs to drain touched entries and check
+/// them against every compiled pattern. Replaces threading the same 6
+/// parameters separately through `run_poller` and the tail drain.
+#[derive(Clone)]
+struct MatchRun {
+    db: Surreal<Any>,
+    compilers: Arc<Vec<PatternCompiler>>,
+    coalescer: coalesce::Coalescer,
+    touched_edges: TouchedEdgeMap,
+    touched_vertices: TouchedVertexMap,
+    mp: MultiProgress,
+}
+
+impl MatchRun {
+    /// Drain `touched_edges`/`touched_vertices` and check them concurrently,
+    /// printing each match as it completes. Returns the count printed.
+    async fn drain(&self) -> usize {
+        drain_and_match(
+            &self.db,
+            &self.compilers,
+            &self.touched_edges,
+            &self.touched_vertices,
+            &self.coalescer,
+            &self.mp,
+        )
+        .await
+    }
 }
 
 /// Unified poller: drains `touched_edges` and `touched_vertices` written during
 /// ingestion and runs per-edge / per-vertex pattern matching.
-#[allow(clippy::too_many_arguments)]
 async fn run_poller(
-    db: Surreal<Any>,
-    compilers: Arc<Vec<PatternCompiler>>,
+    run: MatchRun,
     stop: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
-    coalescer: coalesce::Coalescer,
-    mp: MultiProgress,
-    show_time: bool,
-    touched_edges: TouchedEdgeMap,
-    touched_vertices: TouchedVertexMap,
     printed: Arc<AtomicUsize>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -293,16 +330,7 @@ async fn run_poller(
             _ = shutdown.notified() => true,
         };
 
-        let n = drain_and_match(
-            &db,
-            &compilers,
-            &touched_edges,
-            &touched_vertices,
-            &coalescer,
-            &mp,
-            show_time,
-        )
-        .await;
+        let n = run.drain().await;
         printed.fetch_add(n, Ordering::Relaxed);
 
         if should_stop {
@@ -339,7 +367,6 @@ async fn run_pipeline(
     )
     .unwrap()
     .progress_chars("##-");
-    let show_time = std::env::var("RUST_LOG").is_ok();
 
     let mut compilers_vec = Vec::new();
     for pattern in &config.patterns {
@@ -360,6 +387,28 @@ async fn run_pipeline(
         .ok()
         .and_then(|mut r| r.take::<Option<i64>>(0).ok().flatten())
         .unwrap_or(i64::MAX);
+
+    // A counter, not a set: nothing per-match is retained for the run.
+    let printed = Arc::new(AtomicUsize::new(0));
+
+    // Initial historical sweep, before ingestion starts: catches rows that
+    // existed before this run (checkpoint = 0 on a brand-new pattern sweeps
+    // everything; a pattern seen before only sweeps what's new since its last
+    // checkpoint — see `PatternCompiler::catch_up`). This must run before
+    // ingestion so any action edges it creates get created_at >= run_start
+    // and aren't re-printed by the watermark-based final report below.
+    for c in compilers.iter() {
+        match c.catch_up(db).await {
+            Ok(matches) => {
+                for row in &matches {
+                    print_match(&m, &format_line(row));
+                }
+                printed.fetch_add(matches.len(), Ordering::Relaxed);
+            }
+            Err(e) => error!("initial catch_up sweep failed: {e}"),
+        }
+    }
+
     let touched_edges: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
     let touched_vertices: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
@@ -434,8 +483,6 @@ async fn run_pipeline(
         }
     }
 
-    // A counter, not a set: nothing per-match is retained for the run.
-    let printed = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     // `notify_one` stores a permit, so the signal is not lost if the poller
     // happens not to be waiting when shutdown is requested.
@@ -443,18 +490,20 @@ async fn run_pipeline(
     // One coalescer for the whole run: cloning shares its background batching
     // task rather than spawning a new one on every drain.
     let coalescer = coalesce::Coalescer::new(db.clone());
-    let (db_p, cs, stp, sd, co, mp, te, tv, pt) = (
-        db.clone(),
-        compilers.clone(),
+    let run = MatchRun {
+        db: db.clone(),
+        compilers: compilers.clone(),
+        coalescer,
+        touched_edges: touched_edges.clone(),
+        touched_vertices: touched_vertices.clone(),
+        mp: m.clone(),
+    };
+    let poller = tokio::spawn(run_poller(
+        run.clone(),
         stop.clone(),
         shutdown.clone(),
-        coalescer.clone(),
-        m.clone(),
-        touched_edges.clone(),
-        touched_vertices.clone(),
         printed.clone(),
-    );
-    let poller = tokio::spawn(run_poller(db_p, cs, stp, sd, co, mp, show_time, te, tv, pt));
+    ));
 
     for h in handles {
         h.await.expect("Task failed");
@@ -467,22 +516,14 @@ async fn run_pipeline(
 
     // Race: ingestion may finish between the poller's last drain and its
     // should_stop check, so drain once more here.
-    let tail = drain_and_match(
-        db,
-        &compilers,
-        &touched_edges,
-        &touched_vertices,
-        &coalescer,
-        &m,
-        show_time,
-    )
-    .await;
+    let tail = run.drain().await;
     printed.fetch_add(tail, Ordering::Relaxed);
 
-    // No shutdown checkpoint/catch_up sweep here: nothing writes after the
-    // tail drain above, so a catch_up run would always scan zero rows. The
-    // tail drain plus the created_at-watermark report below already cover
-    // everything a sweep could find.
+    // No catch_up sweep at shutdown (only the initial one above, before
+    // ingestion): nothing writes after the tail drain above, so a catch_up
+    // run here would always scan zero rows. The tail drain plus the
+    // created_at-watermark report below already cover everything a sweep
+    // could find.
 
     // The poller already streamed everything from this run; the final report
     // adds only what existed before it started, selected by watermark.
@@ -493,7 +534,7 @@ async fn run_pipeline(
             .await
             .unwrap_or_default()
         {
-            print_match(&m, &format_line(&row, show_time));
+            print_match(&m, &format_line(&row));
             any_printed = true;
         }
     }

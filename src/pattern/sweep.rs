@@ -1,11 +1,26 @@
 use super::compiler::{PatternCompiler, TriggerContext};
 use crate::utils::{parse_record_id, row_id_string};
-use futures::future::join_all;
 use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tracing::debug;
+
+/// Run `futs` through a bounded `buffer_unordered`, capped at
+/// [`crate::CHECKS_IN_FLIGHT`] — the same limit the live poller uses. Without
+/// it, a full historical sweep (first run against a pre-populated DB, or a
+/// pattern seen for the first time) would open one future per swept row,
+/// tens of thousands in the worst case.
+async fn run_bounded<F, T>(futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    use futures::stream::StreamExt as _;
+    futures::stream::iter(futs)
+        .buffer_unordered(crate::CHECKS_IN_FLIGHT)
+        .collect()
+        .await
+}
 
 impl PatternCompiler {
     /// Bare `created_at < w` predicate for the final-report watermark, or
@@ -100,7 +115,8 @@ impl PatternCompiler {
         crate::metrics::record_query();
         let vertices: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
         let ids: Vec<String> = vertices.iter().filter_map(row_id_string).collect();
-        let outcomes = join_all(ids.iter().map(|id| self.check_vertex(db, id, None))).await;
+        let futs: Vec<_> = ids.iter().map(|id| self.check_vertex(db, id, None)).collect();
+        let outcomes = run_bounded(futs).await;
         for outcome in outcomes {
             match outcome {
                 Ok(matches) => results.extend(matches),
@@ -125,13 +141,16 @@ impl PatternCompiler {
             let query = format!("SELECT in, out FROM {table} WHERE created_at > {checkpoint}");
             crate::metrics::record_query();
             let edges: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
-            let outcomes = join_all(edges.iter().filter_map(|edge| {
-                let in_id = edge.get("in").and_then(|v| v.as_str())?;
-                let out_id = edge.get("out").and_then(|v| v.as_str())?;
-                let trigger = TriggerContext::EdgeTrigger { before_state: None };
-                Some(self.check_edge(db, &table, in_id, out_id, trigger))
-            }))
-            .await;
+            let futs: Vec<_> = edges
+                .iter()
+                .filter_map(|edge| {
+                    let in_id = edge.get("in").and_then(|v| v.as_str())?;
+                    let out_id = edge.get("out").and_then(|v| v.as_str())?;
+                    let trigger = TriggerContext::EdgeTrigger { before_state: None };
+                    Some(self.check_edge(db, &table, in_id, out_id, trigger))
+                })
+                .collect();
+            let outcomes = run_bounded(futs).await;
             for outcome in outcomes {
                 match outcome {
                     Ok(matches) => results.extend(matches),

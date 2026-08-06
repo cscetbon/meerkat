@@ -4,15 +4,30 @@
 //! trip take ~187ms; the same 2000 sent 250 at a time take ~32ms (~6x).
 //! Concurrently-polled callers all enqueue and park before the batch is taken,
 //! so no timer is needed; a batch of one behaves like a direct query.
+//!
+//! Batch dispatch overlaps with batch assembly: each `flush()` runs in its
+//! own spawned task instead of being awaited inline, so the background loop
+//! can start assembling and dispatching the next batch while the DB round
+//! trip for the previous one is still in flight (each job's `reply` carries
+//! its result back independently, so out-of-order completion is fine — see
+//! module-level note in the code below on why cross-batch reordering is safe
+//! for every current caller). A semaphore caps the number of concurrently
+//! in-flight flushes so a slow DB can't let spawned tasks pile up unbounded.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::debug;
 
 /// Upper bound on statements per round trip.
 const MAX_BATCH: usize = 256;
+
+/// Upper bound on concurrently in-flight `flush()` round trips. Bounds the
+/// number of spawned flush tasks so a slow DB can't cause them to pile up
+/// unboundedly while jobs keep arriving.
+const MAX_INFLIGHT_FLUSHES: usize = 8;
 
 /// How a statement's result should be taken: `Option<Value>` errors on a
 /// multi-element array, `Vec<Value>` doesn't accept a bare object.
@@ -43,6 +58,10 @@ impl Coalescer {
     pub(crate) fn new(db: Surreal<Any>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
         tokio::spawn(async move {
+            // Bounds how many flush() round trips may be in flight at once;
+            // acquiring a permit before spawning blocks batch assembly only
+            // once that many are already outstanding.
+            let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_FLUSHES));
             loop {
                 // Block until there is at least one job...
                 let Some(first) = rx.recv().await else { break };
@@ -55,7 +74,19 @@ impl Coalescer {
                         Err(_) => break,
                     }
                 }
-                flush(&db, batch).await;
+                // Dispatch this batch without waiting for its round trip, so
+                // the next batch can be assembled/dispatched concurrently.
+                // Every current caller sends any write+dependent-read in a
+                // single batch (see module doc), so flushes completing out
+                // of order across calls never changes results.
+                let Ok(permit) = inflight.clone().acquire_owned().await else {
+                    break;
+                };
+                let db = db.clone();
+                tokio::spawn(async move {
+                    flush(&db, batch).await;
+                    drop(permit);
+                });
             }
         });
         Self { tx }
