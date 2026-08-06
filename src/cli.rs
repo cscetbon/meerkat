@@ -13,9 +13,9 @@ pub struct Cli {
     #[arg(long, default_value = "mem://")]
     pub db_url: String,
     #[arg(long, default_value = "myns")]
-    pub db_ns: Option<String>,
+    pub db_ns: String,
     #[arg(long, default_value = "mydb")]
-    pub db_name: Option<String>,
+    pub db_name: String,
     #[arg(long, default_value = None)]
     pub db_user: Option<String>,
     #[arg(long, default_value = None)]

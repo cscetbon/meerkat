@@ -4,7 +4,7 @@ use vrl::compiler::runtime::{Runtime, Terminate};
 use vrl::compiler::{compile, Function, Program, TargetValue, TimeZone};
 use vrl::diagnostic::{Diagnostic, DiagnosticMessage, Formatter};
 use vrl::prelude::ExpressionError;
-use vrl::value::{Secrets, Value};
+use vrl::value::{KeyString, Secrets, Value};
 mod utils;
 
 use crate::graph;
@@ -81,20 +81,44 @@ impl CompiledProgram {
         })
     }
 
-    pub fn resolve(&mut self, event: serde_json::Value) -> Result<serde_json::Value, String> {
+    /// Runs the compiled program against one input row and returns only the
+    /// `_meerkat_` subtree the caller actually needs (or `None` if the row
+    /// was filtered/aborted, or produced no vertices/edges).
+    ///
+    /// Takes `event` by reference (the raw row, not a pre-built `{"msg":
+    /// ...}` wrapper) so a caller holding an `Arc<serde_json::Value>` never
+    /// has to clone/re-serialize the whole row just to hand it over — the
+    /// `msg` wrapper is built here, directly from the reference, via VRL's
+    /// `Value: From<&serde_json::Value>` conversion.
+    pub fn resolve(&mut self, event: &serde_json::Value) -> Result<Option<serde_json::Value>, String> {
+        let mut root: BTreeMap<KeyString, Value> = BTreeMap::new();
+        root.insert(KeyString::from("msg"), Value::from(event));
         let mut target = TargetValue {
-            value: Value::from(event),
+            value: Value::Object(root),
             metadata: Value::Object(BTreeMap::new()),
             secrets: Secrets::new(),
         };
         match self.runtime.resolve(&mut target, &self.program, &self.timezone) {
             Ok(_) => {
                 debug!("resolved program: {}", target.value);
-                target.value.try_into().map_err(|e: vrl::value::value::StdError| e.to_string())
+                // Extracted (not cloned then indexed) so the conversion to
+                // serde_json below only walks the subtree the caller reads,
+                // not every other top-level field the VRL script wrote.
+                match target
+                    .value
+                    .as_object_mut()
+                    .and_then(|o| o.remove("_meerkat_"))
+                {
+                    Some(v) => v
+                        .try_into()
+                        .map(Some)
+                        .map_err(|e: vrl::value::value::StdError| e.to_string()),
+                    None => Ok(None),
+                }
             }
             Err(Terminate::Abort(err)) => {
                 debug!("aborting message: {}, event: {}", self.fmt_err(err), target.value);
-                Ok(serde_json::Value::Null)
+                Ok(None)
             }
             Err(Terminate::Error(err)) => Err(format!(
                 "error resolving message: {}, event: {}",

@@ -17,7 +17,6 @@ impl From<String> for Direction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AliasInfo {
     pub alias: Option<String>,
-    pub in_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +28,6 @@ pub struct EdgePattern {
     pub edge_alternatives: Vec<String>,
     pub is_wildcard: bool,
     pub edge_filter: Option<String>,
-    pub conditions: Option<String>,
     pub direction: Direction,
     pub v2_alias_info: AliasInfo,
     pub v2_table: String,
@@ -41,9 +39,4 @@ pub struct VertexPattern {
     pub alias: String,
     pub table: String,
     pub filter: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pattern {
-    Edge(EdgePattern),
 }

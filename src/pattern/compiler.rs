@@ -1,6 +1,6 @@
 use super::action::ActionPattern;
-use super::matching::pattern_matcher::PatternMatcher;
-use super::matching::types::{EdgePattern, Pattern, VertexPattern};
+use super::matching::pattern_parser::{parse_actions, parse_outputs, parse_patterns, parse_vertex_patterns};
+use super::matching::types::{EdgePattern, VertexPattern};
 use super::output::OutputMapping;
 use super::parser;
 use crate::utils::get_relations;
@@ -52,20 +52,16 @@ impl PatternCompiler {
         }
 
         // Parse vertex-only lines into VertexPattern definitions
-        let vertex_defs = PatternMatcher::parse_vertex_patterns(&vertex_only_strs)?;
+        let vertex_defs = parse_vertex_patterns(&vertex_only_strs)?;
 
         // Parse edge lines through get_relations → parse_patterns as before
         let mut relations = Vec::new();
         for s in &edge_strs {
             relations.extend(get_relations(s.clone())?);
         }
-        let patterns = PatternMatcher::parse_patterns(&relations)?;
-        let actions = PatternMatcher::parse_actions(&action_strs)?;
-        let outputs = PatternMatcher::parse_outputs(&output_strs)?;
-        let mut edge_patterns: Vec<EdgePattern> = patterns
-            .into_iter()
-            .map(|Pattern::Edge(ep)| ep)
-            .collect();
+        let mut edge_patterns: Vec<EdgePattern> = parse_patterns(&relations)?;
+        let actions = parse_actions(&action_strs)?;
+        let outputs = parse_outputs(&output_strs)?;
 
         // Normalization: merge vertex-only definitions into edge patterns
         let mut used_aliases = HashSet::new();

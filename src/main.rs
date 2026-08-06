@@ -30,9 +30,27 @@ mod writer;
 
 use crate::writer::{TouchedEdgeMap, TouchedVertexMap};
 
+/// Convert one raw CSV cell to JSON. Most cells in a real dataset are plain
+/// text, which always fails `serde_json::from_str` on the first byte of
+/// parsing — so check the first byte cheaply first and only attempt the
+/// full parse when it could plausibly start a JSON number, bool, null,
+/// object, or array. Anything else (including an empty cell) goes straight
+/// to a string, exactly as it would have after a failed parse.
+fn csv_cell_to_json(v: &str) -> serde_json::Value {
+    let looks_like_json = matches!(
+        v.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'{' | b'[' | b't' | b'f' | b'n' | b'"')
+    );
+    if looks_like_json {
+        serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.to_string()))
+    } else {
+        serde_json::Value::String(v.to_string())
+    }
+}
+
 async fn scrape_source_data(
     path: String,
-    tx: async_broadcast::Sender<serde_json::Value>,
+    tx: async_broadcast::Sender<Arc<serde_json::Value>>,
     notify: Arc<Notify>,
     bar: ProgressBar,
 ) {
@@ -53,11 +71,7 @@ async fn scrape_source_data(
         let mut json_map: serde_json::Map<String, serde_json::Value> = headers
             .iter()
             .zip(record.iter())
-            .map(|(k, v)| {
-                let value = serde_json::from_str(v)
-                    .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
-                (k.to_string(), value)
-            })
+            .map(|(k, v)| (k.to_string(), csv_cell_to_json(v)))
             .collect();
 
         json_map.insert(
@@ -71,13 +85,23 @@ async fn scrape_source_data(
         bar.set_position(byte_offset);
         row_index = row_index.saturating_add(1);
 
-        let json = serde_json::Value::Object(json_map);
-        if tx.broadcast(json.clone()).await.is_err() {
+        // Wrapped once here: every receiver's own clone-on-recv (all but the
+        // last waiter on the broadcast channel) becomes an `Arc::clone`
+        // (refcount bump) instead of a deep JSON clone.
+        let json = Arc::new(serde_json::Value::Object(json_map));
+        if let Err(err) = tx.broadcast(json).await {
             let mut backoff = 1u64;
-            while tx.try_broadcast(json.clone()).is_err() {
-                error!("Failed to broadcast from {path}");
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(64);
+            let mut json = err.into_inner();
+            loop {
+                match tx.try_broadcast(json) {
+                    Ok(_) => break,
+                    Err(err) => {
+                        error!("Failed to broadcast from {path}");
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        backoff = (backoff * 2).min(64);
+                        json = err.into_inner();
+                    }
+                }
             }
         }
     }
@@ -397,12 +421,11 @@ async fn run_pipeline(
                     touched_vertices.clone(),
                 );
                 while let Ok(msg) = rx.recv().await {
-                    match program.resolve(serde_json::json!({ "msg": msg })) {
-                        Ok(resolved) => {
-                            if let Some(graph_data) = resolved.get("_meerkat_") {
-                                batcher.push_record(graph_data).await;
-                            }
+                    match program.resolve(&msg) {
+                        Ok(Some(graph_data)) => {
+                            batcher.push_record(&graph_data).await;
                         }
+                        Ok(None) => {}
                         Err(err) => error!("{err}"),
                     }
                 }
@@ -507,16 +530,15 @@ async fn main() {
         })
         .collect();
 
-    let db = database::Database::new(
+    let db = database::connect_db(
         &cli.db_url,
-        cli.db_ns,
-        cli.db_name,
-        cli.db_user,
-        cli.db_password,
+        &cli.db_ns,
+        &cli.db_name,
+        cli.db_user.as_deref(),
+        cli.db_password.as_deref(),
     )
     .await
-    .expect("Unable to connect to database")
-    .client;
+    .expect("Unable to connect to database");
 
     println!("Searching for patterns...\n");
     run_pipeline(&config, &variables, &db).await;
