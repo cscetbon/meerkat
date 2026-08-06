@@ -119,6 +119,21 @@ pub fn get_node_id(node: &serde_json::Value, field: &str) -> RecordId {
     RecordId::new(table.as_str(), json_to_key(value))
 }
 
+/// Shared test-only helpers, reused across `main.rs`'s, `writer.rs`'s, and
+/// `pattern/compiler_tests.rs`'s test modules to avoid copy-pasting the same
+/// in-memory DB setup dozens of times.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use surrealdb::Surreal;
+    use surrealdb::engine::any::Any;
+
+    pub(crate) async fn test_db() -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("test").await.unwrap();
+        db
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

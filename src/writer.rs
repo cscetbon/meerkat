@@ -264,6 +264,7 @@ impl Batcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::testutil::test_db;
 
     fn graph_data() -> serde_json::Value {
         serde_json::json!({
@@ -308,8 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn flush_reports_error_after_exhausting_retries() {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("t").use_db("t").await.unwrap();
+        let db = test_db().await;
         let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
         let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
@@ -343,8 +343,7 @@ mod tests {
     /// for a row that was never written.
     #[tokio::test]
     async fn per_statement_failure_is_not_recorded_as_a_write() {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("t").use_db("t").await.unwrap();
+        let db = test_db().await;
         let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
         let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
@@ -380,8 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn batcher_flushes_at_threshold_and_on_finish() {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("t").use_db("t").await.unwrap();
+        let db = test_db().await;
         let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
         let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 

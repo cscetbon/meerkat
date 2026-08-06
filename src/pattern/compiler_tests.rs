@@ -1,5 +1,6 @@
 use super::compiler::{PatternCompiler, TriggerContext};
 use super::matching::types::Direction;
+use crate::utils::testutil::test_db;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
@@ -81,8 +82,7 @@ async fn count_results(db: &Surreal<Any>, table: &str) -> usize {
 
 #[tokio::test]
 async fn test_output_fields_stored_on_match() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -136,8 +136,7 @@ async fn test_output_fields_stored_on_match() {
 
 #[tokio::test]
 async fn test_end_to_end_pattern_matching() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -175,8 +174,7 @@ async fn test_end_to_end_pattern_matching() {
 
 #[tokio::test]
 async fn test_reverse_insertion_order() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -204,8 +202,7 @@ async fn test_reverse_insertion_order() {
 
 #[tokio::test]
 async fn test_no_false_positive() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -244,8 +241,7 @@ async fn test_no_false_positive() {
 
 #[tokio::test]
 async fn test_multiple_matches() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -285,8 +281,7 @@ async fn test_multiple_matches() {
 
 #[tokio::test]
 async fn test_with_reverse_arrow_syntax() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -326,8 +321,7 @@ async fn test_with_reverse_arrow_syntax() {
 
 #[tokio::test]
 async fn test_with_complex_edge_ids() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -367,8 +361,7 @@ async fn test_with_complex_edge_ids() {
 
 #[tokio::test]
 async fn test_real_data_interleaved() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -411,8 +404,7 @@ async fn test_real_data_interleaved() {
 
 #[tokio::test]
 async fn test_concurrent_edge_creation() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -467,8 +459,7 @@ async fn test_concurrent_edge_creation() {
 
 #[tokio::test]
 async fn test_three_edge_pattern() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -527,8 +518,7 @@ async fn test_three_edge_pattern() {
 
 #[tokio::test]
 async fn test_three_edge_no_false_positive() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -572,8 +562,7 @@ async fn test_three_edge_no_false_positive() {
 
 #[tokio::test]
 async fn test_no_duplicate_on_retrigger() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -626,8 +615,7 @@ async fn test_no_duplicate_on_retrigger() {
 /// Action edges are semantic outputs, not dedup tokens.
 #[tokio::test]
 async fn test_recreate_after_delete() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -674,8 +662,7 @@ async fn test_recreate_after_delete() {
 
 #[tokio::test]
 async fn test_pattern_without_actions() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -713,8 +700,7 @@ async fn test_pattern_without_actions() {
 
 #[tokio::test]
 async fn test_pattern_without_actions_multiple_matches() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -763,8 +749,7 @@ async fn test_pattern_without_actions_multiple_matches() {
 
 #[tokio::test]
 async fn test_pattern_without_actions_no_false_positive() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -793,8 +778,7 @@ async fn test_pattern_without_actions_no_false_positive() {
 
 #[tokio::test]
 async fn test_pattern_with_multiple_actions() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -845,8 +829,7 @@ async fn test_pattern_with_multiple_actions() {
 
 #[tokio::test]
 async fn test_check_edge_per_edge_matching() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -906,8 +889,7 @@ async fn test_check_edge_per_edge_matching() {
 /// produces no new matches.
 #[tokio::test]
 async fn test_checkpoint_prevents_cross_run_reprocessing() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -980,8 +962,7 @@ async fn test_checkpoint_prevents_cross_run_reprocessing() {
 /// completing piece check to avoid duplicates.
 #[tokio::test]
 async fn test_new_pattern_full_historical_sweep() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     // Create data BEFORE the pattern compiler exists
     // Use a temporary compiler just to set up timestamp fields
@@ -1050,8 +1031,7 @@ async fn test_new_pattern_full_historical_sweep() {
 
 #[tokio::test]
 async fn test_check_edge_three_edge_pattern() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1099,8 +1079,7 @@ async fn test_check_edge_three_edge_pattern() {
 /// Calling catch_up twice with the same data must not double-report.
 #[tokio::test]
 async fn test_no_double_report_same_run() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1145,8 +1124,7 @@ async fn test_no_double_report_same_run() {
 /// missing (created_at constraint) and does not trigger.
 #[tokio::test]
 async fn test_completing_piece_only_last_edge_reports() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1231,8 +1209,7 @@ async fn test_completing_piece_only_last_edge_reports() {
 /// passes its filter is treated as STALE and does not produce a duplicate.
 #[tokio::test]
 async fn test_edge_update_staleness() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1299,8 +1276,7 @@ async fn test_edge_update_staleness() {
 /// returning match output instead of an empty vec.
 #[tokio::test]
 async fn test_pattern_without_actions_check_edge() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1352,8 +1328,7 @@ async fn test_pattern_without_actions_check_edge() {
 /// are found using traversals and the full pattern is re-checked.
 #[tokio::test]
 async fn test_vertex_trigger_connected_edges() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1871,8 +1846,7 @@ fn test_vertex_only_merged_into_v2_of_inline_edge() {
 /// Standalone vertex-only pattern: check_vertex detects create.
 #[tokio::test]
 async fn test_vertex_only_pattern_check_vertex_create() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1899,8 +1873,7 @@ async fn test_vertex_only_pattern_check_vertex_create() {
 /// Standalone vertex-only pattern: check_vertex skips when filter not passed.
 #[tokio::test]
 async fn test_vertex_only_pattern_check_vertex_filter_fail() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1929,8 +1902,7 @@ async fn test_vertex_only_pattern_check_vertex_filter_fail() {
 /// Standalone vertex-only pattern: staleness check on update.
 #[tokio::test]
 async fn test_vertex_only_pattern_staleness() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -1983,8 +1955,7 @@ async fn test_vertex_only_pattern_staleness() {
 /// creates are NEW, updates are STALE (vertex already existed).
 #[tokio::test]
 async fn test_vertex_only_pattern_no_filter_staleness() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2026,8 +1997,7 @@ async fn test_vertex_only_pattern_no_filter_staleness() {
 /// + b — catch_up sweeps standalone vertex-only patterns.
 #[tokio::test]
 async fn test_vertex_only_pattern_catch_up() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2060,8 +2030,7 @@ async fn test_vertex_only_pattern_catch_up() {
 /// query_results for standalone vertex-only patterns.
 #[tokio::test]
 async fn test_vertex_only_pattern_query_results() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2099,8 +2068,7 @@ async fn test_vertex_only_pattern_query_results() {
 /// + End-to-end: bare edge with vertex-only filter, then matching.
 #[tokio::test]
 async fn test_bare_edge_with_vertex_filter_end_to_end() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     // Use vertex-only line to define filter, bare edge references alias
     let compiler = PatternCompiler::new(
@@ -2147,8 +2115,7 @@ async fn test_bare_edge_with_vertex_filter_end_to_end() {
 /// Bare edge with vertex filter: no match when filter fails.
 #[tokio::test]
 async fn test_bare_edge_with_vertex_filter_no_match() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2195,8 +2162,7 @@ async fn test_bare_edge_with_vertex_filter_no_match() {
 /// check_vertex on wrong table should produce no results.
 #[tokio::test]
 async fn test_vertex_only_pattern_wrong_table() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2225,8 +2191,7 @@ async fn test_vertex_only_pattern_wrong_table() {
 /// b — catch_up for standalone vertex-only without filter sweeps all new vertices.
 #[tokio::test]
 async fn test_vertex_only_no_filter_catch_up() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2265,8 +2230,7 @@ async fn test_vertex_only_no_filter_catch_up() {
 /// the edge pass the filter, a match is reported.
 #[tokio::test]
 async fn test_edge_filter_check_traversal() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     // Edge filter on `directed`: only edges with award = 'Oscar'
     let compiler = PatternCompiler::new(
@@ -2347,8 +2311,7 @@ async fn test_edge_filter_check_traversal() {
 /// via catch_up's vertex sweep.
 #[tokio::test]
 async fn test_vertex_filter_check_traversal() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2408,8 +2371,7 @@ async fn test_vertex_filter_check_traversal() {
 /// the RELATE uses a deterministic ID (idempotent).
 #[tokio::test]
 async fn test_wildcard_edge_no_re_report() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2495,8 +2457,7 @@ async fn test_wildcard_edge_no_re_report() {
 /// deterministically by pinning `created_at` to a constant.
 #[tokio::test]
 async fn test_edges_sharing_created_at_still_match() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2580,8 +2541,7 @@ async fn test_edges_sharing_created_at_still_match() {
 /// than quietly stop covering the case.
 #[tokio::test]
 async fn test_match_not_reported_again_when_same_edge_rewritten_later() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"
@@ -2663,8 +2623,7 @@ async fn test_match_not_reported_again_when_same_edge_rewritten_later() {
 /// to be reported a second time.
 #[tokio::test]
 async fn test_query_results_before_watermark_selects_only_preexisting() {
-    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-    db.use_ns("test").use_db("test").await.unwrap();
+    let db = test_db().await;
 
     let compiler = PatternCompiler::new(
         r#"

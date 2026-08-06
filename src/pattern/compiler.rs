@@ -1,6 +1,6 @@
 use super::action::ActionPattern;
 use super::matching::pattern_parser::{parse_actions, parse_outputs, parse_patterns, parse_vertex_patterns};
-use super::matching::types::{EdgePattern, VertexPattern};
+use super::matching::types::{AliasInfo, EdgePattern, VertexPattern};
 use super::output::OutputMapping;
 use super::parser;
 use crate::utils::get_relations;
@@ -36,6 +36,39 @@ pub struct PatternCompiler {
     pub(crate) pattern_hash: u64,
 }
 
+/// Merges a vertex-only definition into one endpoint (v1 or v2) of an edge pattern.
+///
+/// If the endpoint has no alias (a bare table reference like `m`), looks up the
+/// vertex def by table name and adopts its alias, table, and (if unset) filter.
+/// If the endpoint already has an explicit alias, looks up the vertex def by
+/// alias and adopts only its filter (if the endpoint's filter is unset).
+/// Either way, records the adopted alias into `used_aliases`.
+fn merge_vertex_def(
+    alias_info: &mut AliasInfo,
+    table: &mut String,
+    filter: &mut Option<String>,
+    vertex_defs: &[VertexPattern],
+    used_aliases: &mut HashSet<String>,
+) {
+    if alias_info.alias.is_none() {
+        if let Some(vp) = vertex_defs.iter().find(|v| v.alias == *table) {
+            alias_info.alias = Some(vp.alias.clone());
+            *table = vp.table.clone();
+            if filter.is_none() {
+                *filter = vp.filter.clone();
+            }
+            used_aliases.insert(vp.alias.clone());
+        }
+    } else if let Some(alias) = &alias_info.alias
+        && let Some(vp) = vertex_defs.iter().find(|v| &v.alias == alias)
+    {
+        if filter.is_none() {
+            *filter = vp.filter.clone();
+        }
+        used_aliases.insert(alias.clone());
+    }
+}
+
 impl PatternCompiler {
     pub fn new(input: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let (pattern_strs, action_strs, output_strs) = parser::parse(input)?;
@@ -66,43 +99,20 @@ impl PatternCompiler {
         // Normalization: merge vertex-only definitions into edge patterns
         let mut used_aliases = HashSet::new();
         for ep in &mut edge_patterns {
-            // Check v1: if no alias (bare reference like `m` parsed as table), look up in vertex defs
-            if ep.v1_alias_info.alias.is_none() {
-                if let Some(vp) = vertex_defs.iter().find(|v| v.alias == ep.v1_table) {
-                    ep.v1_alias_info.alias = Some(vp.alias.clone());
-                    ep.v1_table = vp.table.clone();
-                    if ep.v1_filter.is_none() {
-                        ep.v1_filter = vp.filter.clone();
-                    }
-                    used_aliases.insert(vp.alias.clone());
-                }
-            } else if let Some(alias) = &ep.v1_alias_info.alias
-                && let Some(vp) = vertex_defs.iter().find(|v| &v.alias == alias)
-            {
-                // v1 has explicit alias — merge filter from vertex def if available
-                if ep.v1_filter.is_none() {
-                    ep.v1_filter = vp.filter.clone();
-                }
-                used_aliases.insert(alias.clone());
-            }
-            // Check v2: same logic
-            if ep.v2_alias_info.alias.is_none() {
-                if let Some(vp) = vertex_defs.iter().find(|v| v.alias == ep.v2_table) {
-                    ep.v2_alias_info.alias = Some(vp.alias.clone());
-                    ep.v2_table = vp.table.clone();
-                    if ep.v2_filter.is_none() {
-                        ep.v2_filter = vp.filter.clone();
-                    }
-                    used_aliases.insert(vp.alias.clone());
-                }
-            } else if let Some(alias) = &ep.v2_alias_info.alias
-                && let Some(vp) = vertex_defs.iter().find(|v| &v.alias == alias)
-            {
-                if ep.v2_filter.is_none() {
-                    ep.v2_filter = vp.filter.clone();
-                }
-                used_aliases.insert(alias.clone());
-            }
+            merge_vertex_def(
+                &mut ep.v1_alias_info,
+                &mut ep.v1_table,
+                &mut ep.v1_filter,
+                &vertex_defs,
+                &mut used_aliases,
+            );
+            merge_vertex_def(
+                &mut ep.v2_alias_info,
+                &mut ep.v2_table,
+                &mut ep.v2_filter,
+                &vertex_defs,
+                &mut used_aliases,
+            );
         }
 
         // Remaining unmerged vertex-only lines → standalone vertex patterns

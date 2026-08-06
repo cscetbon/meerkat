@@ -547,12 +547,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn test_db() -> Surreal<Any> {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("test").use_db("test").await.unwrap();
-        db
-    }
+    use crate::utils::testutil::test_db;
 
     fn write_temp_csv(name: &str, content: &str) -> String {
         let path = std::env::temp_dir().join(name);
@@ -1035,12 +1030,15 @@ wall_ms={wall_ms} rows={rows} matches={}",
     }
 
     /// Helper to count records in a SurrealDB table.
-    async fn count_table(db: &Surreal<Any>, table: &str) -> usize {
-        let Ok(mut result) = db.query(format!("SELECT * FROM {table}")).await else {
+    async fn count_results(db: &Surreal<Any>, table: &str) -> usize {
+        let Ok(mut result) = db
+            .query(format!("SELECT count() as c FROM {table} GROUP ALL"))
+            .await
+        else {
             return 0;
         };
-        let rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-        rows.len()
+        let row: Option<serde_json::Value> = result.take(0).unwrap_or(None);
+        row.and_then(|v| v["c"].as_u64()).unwrap_or(0) as usize
     }
 
     /// Returns the shared YAML config for the pre-loaded DB tests.
@@ -1152,7 +1150,7 @@ Link,Monitors,4,300,",
             "Run 1: Sensor-1/Zone-100 and Sensor-2/Zone-200 should match"
         );
         assert_eq!(
-            count_table(&db, "full_coverage").await,
+            count_results(&db, "full_coverage").await,
             2,
             "Run 1: 2 action edges in full_coverage"
         );
@@ -1162,7 +1160,7 @@ Link,Monitors,4,300,",
         let results2 = run_pipeline(&config, &vars2, &db).await;
         let _ = std::fs::remove_file(&csv_run2);
 
-        let count = count_table(&db, "full_coverage").await;
+        let count = count_results(&db, "full_coverage").await;
         assert_eq!(
             count, 3,
             "Run 2: 2 old + 1 new (Barometer-C) = 3 action edges, got {count}"
@@ -1217,14 +1215,14 @@ Link,Alerts,2,200,",
         // ── Run 1: initial load ──
         let results1 = run_pipeline(&config, &vars, &db).await;
 
-        let count_after_run1 = count_table(&db, "full_coverage").await;
+        let count_after_run1 = count_results(&db, "full_coverage").await;
         assert_eq!(count_after_run1, 2, "Run 1: 2 matches expected");
 
         // ── Run 2: exact same CSV ──
         let results2 = run_pipeline(&config, &vars, &db).await;
         let _ = std::fs::remove_file(&csv);
 
-        let count_after_run2 = count_table(&db, "full_coverage").await;
+        let count_after_run2 = count_results(&db, "full_coverage").await;
         assert_eq!(
             count_after_run2, count_after_run1,
             "Re-ingesting identical data must not create new action edges"
