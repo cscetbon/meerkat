@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::path::Path;
 
 use clap::Parser;
@@ -30,26 +30,25 @@ fn default_config_path() -> String {
         .to_string()
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Config {
     pub sources: Vec<Source>,
     pub patterns: Vec<Pattern>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Source {
-    pub r#type: String,
     pub path: String,
     pub format: Format,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Format {
     pub filter: Option<String>,
     pub load: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Pattern {
     pub r#match: String,
 }

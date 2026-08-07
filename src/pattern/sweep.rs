@@ -99,15 +99,14 @@ impl PatternCompiler {
 
     /// Sweep a vertex table for rows updated after `checkpoint` (optionally
     /// narrowed by `filter`), running `check_vertex` concurrently on every
-    /// match and extending `results` with the outputs.
+    /// match. Returns the match outputs produced.
     async fn sweep_vertex_table(
         &self,
         db: &Surreal<Any>,
         table: &str,
         checkpoint: i64,
         filter: Option<&str>,
-        results: &mut Vec<serde_json::Value>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
         let query = match filter {
             Some(f) => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint} AND {f}"),
             None => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint}"),
@@ -117,13 +116,14 @@ impl PatternCompiler {
         let ids: Vec<String> = vertices.iter().filter_map(row_id_string).collect();
         let futs: Vec<_> = ids.iter().map(|id| self.check_vertex(db, id, None)).collect();
         let outcomes = run_bounded(futs).await;
+        let mut results = Vec::new();
         for outcome in outcomes {
             match outcome {
                 Ok(matches) => results.extend(matches),
                 Err(e) => debug!("catch_up vertex sweep on {table}: check_vertex failed: {e}"),
             }
         }
-        Ok(())
+        Ok(results)
     }
 
     /// Sweep all edges, vertices, and standalone vertex-only patterns above the checkpoint,
@@ -136,42 +136,69 @@ impl PatternCompiler {
         let checkpoint = self.load_checkpoint(db).await?.unwrap_or(0);
         let mut results = Vec::new();
 
-        // Edge sweep — process edges created after the checkpoint
-        for table in self.input_edge_tables() {
-            let query = format!("SELECT in, out FROM {table} WHERE created_at > {checkpoint}");
-            crate::metrics::record_query();
-            let edges: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
-            let futs: Vec<_> = edges
-                .iter()
-                .filter_map(|edge| {
-                    let in_id = edge.get("in").and_then(|v| v.as_str())?;
-                    let out_id = edge.get("out").and_then(|v| v.as_str())?;
-                    let trigger = TriggerContext::EdgeTrigger { before_state: None };
-                    Some(self.check_edge(db, &table, in_id, out_id, trigger))
-                })
-                .collect();
-            let outcomes = run_bounded(futs).await;
-            for outcome in outcomes {
-                match outcome {
-                    Ok(matches) => results.extend(matches),
-                    Err(e) => debug!("catch_up edge sweep: check_edge failed: {e}"),
-                }
+        // Edge sweep — process edges created after the checkpoint. Tables are
+        // independent, so their SELECTs run concurrently and every table's
+        // candidate edges land in one combined bounded fan-out below, instead
+        // of draining one table's fan-out before the next table even starts.
+        let tables = self.input_edge_tables();
+        let per_table_edges: Vec<_> = futures::future::join_all(tables.iter().map(|table| {
+            let table = table.clone();
+            async move {
+                let query = format!("SELECT in, out FROM {table} WHERE created_at > {checkpoint}");
+                crate::metrics::record_query();
+                let edges: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
+                Ok::<_, Box<dyn Error + Send + Sync>>((table, edges))
+            }
+        }))
+        .await;
+
+        let mut touched: Vec<(String, String, String)> = Vec::new();
+        for result in per_table_edges {
+            let (table, edges) = result?;
+            for edge in &edges {
+                let Some(in_id) = edge.get("in").and_then(|v| v.as_str()) else { continue };
+                let Some(out_id) = edge.get("out").and_then(|v| v.as_str()) else { continue };
+                touched.push((table.clone(), in_id.to_string(), out_id.to_string()));
+            }
+        }
+        let futs: Vec<_> = touched
+            .iter()
+            .map(|(table, in_id, out_id)| {
+                self.check_edge(db, table, in_id, out_id, TriggerContext::EdgeTrigger { before_state: None })
+            })
+            .collect();
+        for outcome in run_bounded(futs).await {
+            match outcome {
+                Ok(matches) => results.extend(matches),
+                Err(e) => debug!("catch_up edge sweep: check_edge failed: {e}"),
             }
         }
 
-        // Vertex sweep — process vertices updated after the checkpoint
-        for (table, filter) in self.vertex_filter_entries() {
-            self.sweep_vertex_table(db, &table, checkpoint, Some(&filter), &mut results)
-                .await?;
+        // Vertex sweep — process vertices updated after the checkpoint, one
+        // table's query/fan-out concurrent with the next's.
+        let vertex_filters = self.vertex_filter_entries();
+        let vertex_filter_results = futures::future::join_all(
+            vertex_filters
+                .iter()
+                .map(|(table, filter)| self.sweep_vertex_table(db, table, checkpoint, Some(filter))),
+        )
+        .await;
+        for r in vertex_filter_results {
+            results.extend(r?);
         }
 
         // Advance the checkpoint to now
         self.advance_checkpoint(db).await?;
 
         // Standalone vertex-only pattern sweep
-        for vp in &self.vertex_patterns {
-            self.sweep_vertex_table(db, &vp.table, checkpoint, vp.filter.as_deref(), &mut results)
-                .await?;
+        let vertex_only_results = futures::future::join_all(
+            self.vertex_patterns
+                .iter()
+                .map(|vp| self.sweep_vertex_table(db, &vp.table, checkpoint, vp.filter.as_deref())),
+        )
+        .await;
+        for r in vertex_only_results {
+            results.extend(r?);
         }
 
         Ok(results)
@@ -197,28 +224,42 @@ impl PatternCompiler {
         let ts_filter = Self::watermark_predicate(before);
 
         if !self.actions.is_empty() {
-            // `id` keys the `_reported` lookup below; stripped before returning.
             let select = self.output_select_clause();
             let where_clause = Self::where_clause(ts_filter.as_deref());
             let mut all = Vec::new();
             for action in &self.actions {
                 crate::metrics::record_query();
+                // in/out key the _reported lookup below via match_key_from_ids
+                // — the same derivation every other discovery path uses,
+                // rather than a second, independent one built from the row's
+                // own id. Both stripped before returning.
                 let rows: Vec<serde_json::Value> = db
-                    .query(format!("SELECT id, {select} FROM {}{where_clause}", action.edge))
+                    .query(format!("SELECT in, out, {select} FROM {}{where_clause}", action.edge))
                     .await?
                     .take(0)
                     .unwrap_or_default();
                 for mut row in rows {
                     if skip_already_reported {
-                        let Some(id) = row_id_string(&row) else { continue };
-                        // Defensive: report anything live/catch_up missed.
-                        if self.is_reported(db, &id).await? {
-                            continue;
+                        let ids = row
+                            .get("in")
+                            .and_then(|v| v.as_str())
+                            .zip(row.get("out").and_then(|v| v.as_str()));
+                        if let Some((in_id, out_id)) = ids {
+                            let aliases = HashMap::from([
+                                (action.from_alias.clone(), parse_record_id(in_id)),
+                                (action.to_alias.clone(), parse_record_id(out_id)),
+                            ]);
+                            let key = self.match_key_from_ids(&aliases);
+                            // Claims the key; defensively reports anything
+                            // live/catch_up missed.
+                            if !self.mark_reported(db, None, &key).await? {
+                                continue;
+                            }
                         }
-                        self.mark_reported(db, None, &id).await?;
                     }
                     if let Some(obj) = row.as_object_mut() {
-                        obj.remove("id");
+                        obj.remove("in");
+                        obj.remove("out");
                     }
                     all.push(row);
                 }

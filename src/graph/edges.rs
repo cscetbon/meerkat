@@ -1,4 +1,4 @@
-use crate::graph::utils::{append_to_array, remove_sub_objects};
+use crate::graph::utils::append_to_array;
 use crate::utils::get_relations;
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -70,12 +70,13 @@ fn get_action_content(
     }
 
     let name = &action[1..]; // strip leading @
-    let action_value = if name.is_empty() {
-        root.clone()
+    let action_value: &Value = if name.is_empty() {
+        root
     } else {
-        name.parse::<OwnedValuePath>().ok()
-            .and_then(|p| root.get(&p).cloned())
-            .unwrap_or(Value::Null)
+        let path = name
+            .parse::<OwnedValuePath>()
+            .map_err(|_| format!("edge @{name} can't be found"))?;
+        root.get(&path).ok_or_else(|| format!("edge @{name} can't be found"))?
     };
 
     let Value::Object(content) = action_value else {
@@ -86,7 +87,16 @@ fn get_action_content(
         return Err(format!("edge @{name} does not have an id"));
     };
 
-    let mut result = remove_sub_objects(content);
+    // Clone only the fields kept: nested vertex refs (their own object has an
+    // "id") and "id" itself are filtered here by reference, instead of
+    // cloning the whole record up front and discarding most of it right after.
+    let mut result: BTreeMap<KeyString, Value> = content
+        .iter()
+        .filter(|(k, v)| {
+            k.as_str() != "id" && !matches!(v, Value::Object(inner) if inner.contains_key("id"))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     result.insert(KeyString::from("id"), id);
     result.remove("_meerkat_");
     Ok(result)

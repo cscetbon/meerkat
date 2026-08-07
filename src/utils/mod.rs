@@ -2,6 +2,23 @@ use regex::Regex;
 use std::sync::LazyLock;
 use surrealdb::types::{Array, RecordId, RecordIdKey, Value};
 
+/// Shared exponential-backoff strategy: `base_ms` starting delay, capped at
+/// `max_delay`, jittered, for up to `attempts` tries. Used by `writer::flush`
+/// and `coalesce::flush`, whose retry *loops* differ enough (a permanent-error
+/// short-circuit in one, none in the other; a second per-statement retry axis
+/// in the other) that only the strategy construction itself is shared.
+pub(crate) fn backoff_strategy(
+    base_ms: u64,
+    max_delay: std::time::Duration,
+    attempts: usize,
+) -> impl Iterator<Item = std::time::Duration> {
+    use tokio_retry::strategy::{ExponentialBackoff, jitter};
+    ExponentialBackoff::from_millis(base_ms)
+        .max_delay(max_delay)
+        .map(jitter)
+        .take(attempts)
+}
+
 /// Parse a SurrealDB record ID string (e.g. "person:1") into a RecordId.
 pub fn parse_record_id(s: &str) -> RecordId {
     let (table, key_str) = s.split_once(':').expect("Invalid record ID format");

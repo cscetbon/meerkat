@@ -9,7 +9,6 @@ mod utils;
 
 use crate::graph;
 use graph::{edges::CreateEdges, id::RecordId, vertex::CreateVertex};
-use std::fmt;
 use utils::{RE_EDGES, RE_VERTEX};
 
 pub struct CompiledProgram {
@@ -17,20 +16,6 @@ pub struct CompiledProgram {
     runtime: Runtime,
     source_code: String,
     timezone: TimeZone,
-}
-
-impl fmt::Display for CompiledProgram {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.source_code)
-    }
-}
-
-impl fmt::Debug for CompiledProgram {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompiledProgram")
-            .field("source_code", &self.source_code)
-            .finish()
-    }
 }
 
 impl CompiledProgram {

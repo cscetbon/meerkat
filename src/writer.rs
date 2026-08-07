@@ -4,14 +4,13 @@
 //! Content is *bound*, never interpolated: inlining a multi-KB record into the
 //! statement text forces the server to re-parse it on every write.
 
-use crate::utils::{get_node_id, is_absent_or_null};
+use crate::utils::{backoff_strategy, get_node_id, is_absent_or_null};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::ToSql;
-use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tracing::error;
 
 /// Errors that fail identically on every attempt — retrying only burns the
@@ -128,10 +127,7 @@ pub(crate) async fn flush(
         .collect::<Vec<_>>()
         .join(";\n");
 
-    let mut strategy = ExponentialBackoff::from_millis(500)
-        .max_delay(Duration::from_secs(64))
-        .map(jitter)
-        .take(10);
+    let mut strategy = backoff_strategy(500, Duration::from_secs(64), 10);
 
     let mut response = loop {
         crate::metrics::record_write();

@@ -169,12 +169,8 @@ fn answer(response: &mut surrealdb::IndexedResults, job: Job, idx: usize) {
 /// transient error silently loses or "unreports" a real match.
 async fn flush(db: &Surreal<Any>, mut batch: Vec<Job>, fail_attempts: &std::sync::atomic::AtomicUsize) {
     use std::sync::atomic::Ordering;
-    use tokio_retry::strategy::{ExponentialBackoff, jitter};
 
-    let mut strategy = ExponentialBackoff::from_millis(100)
-        .max_delay(std::time::Duration::from_secs(5))
-        .map(jitter)
-        .take(8);
+    let mut strategy = crate::utils::backoff_strategy(100, std::time::Duration::from_secs(5), 8);
 
     loop {
         let (sql, offsets) = assemble(&batch);

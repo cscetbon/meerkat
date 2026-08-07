@@ -397,8 +397,9 @@ async fn run_pipeline(
     // checkpoint — see `PatternCompiler::catch_up`). This must run before
     // ingestion so any action edges it creates get created_at >= run_start
     // and aren't re-printed by the watermark-based final report below.
-    for c in compilers.iter() {
-        match c.catch_up(db).await {
+    let catch_ups = futures::future::join_all(compilers.iter().map(|c| c.catch_up(db))).await;
+    for result in catch_ups {
+        match result {
             Ok(matches) => {
                 for row in &matches {
                     print_match(&m, &format_line(row));
@@ -528,12 +529,12 @@ async fn run_pipeline(
     // The poller already streamed everything from this run; the final report
     // adds only what existed before it started and isn't already reported.
     let mut any_printed = printed.load(Ordering::Relaxed) > 0;
-    for c in compilers.iter() {
-        for row in c
-            .query_results_before(db, Some(run_start), true)
-            .await
-            .unwrap_or_default()
-        {
+    let final_reports = futures::future::join_all(
+        compilers.iter().map(|c| c.query_results_before(db, Some(run_start), true)),
+    )
+    .await;
+    for rows in final_reports {
+        for row in rows.unwrap_or_default() {
             print_match(&m, &format_line(&row));
             any_printed = true;
         }
@@ -543,9 +544,10 @@ async fn run_pipeline(
     }
 
     // The return value is the full result set, historical rows included.
+    let historical = futures::future::join_all(compilers.iter().map(|c| c.query_results(db))).await;
     let mut results = Vec::new();
-    for c in compilers.iter() {
-        results.extend(c.query_results(db).await.unwrap_or_default());
+    for rows in historical {
+        results.extend(rows.unwrap_or_default());
     }
     results
 }

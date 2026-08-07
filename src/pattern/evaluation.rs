@@ -147,6 +147,21 @@ impl PatternCompiler {
         Self::eval_bool_query(db, coalescer, query).await
     }
 
+    /// Whether an update to an existing row is stale: with no filter, any
+    /// update to a row that already existed is stale; with a filter, stale
+    /// iff the old state already passed it.
+    async fn is_stale_update(
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        old: &serde_json::Value,
+        filter: Option<&str>,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        match filter {
+            None => Ok(true),
+            Some(f) => Self::old_passes_filter(db, coalescer, old, f).await,
+        }
+    }
+
     /// Check whether a single new/updated edge completes any pattern, via
     /// targeted queries rather than a full table scan. Returns one output
     /// value per match found.
@@ -187,24 +202,11 @@ impl PatternCompiler {
                 before_state: Some(old),
             } = &trigger
             {
-                if ep.edge_filter.is_none() {
-                    // No filter: edge already existed with correct endpoints → STALE
-                    debug!(
-                        "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, no filter)"
-                    );
+                if Self::is_stale_update(db, coalescer, old, ep.edge_filter.as_deref()).await? {
+                    debug!("check_edge: edge {edge_table} {in_id}->{out_id} STALE (update)");
                     continue;
                 }
-                // Has filter: evaluate old state against filter using SurrealDB
-                let filter = ep.edge_filter.as_ref().unwrap();
-                if Self::old_passes_filter(db, coalescer, old, filter).await? {
-                    debug!(
-                        "check_edge: edge {edge_table} {in_id}->{out_id} STALE (update, old passed filter)"
-                    );
-                    continue;
-                }
-                debug!(
-                    "check_edge: edge {edge_table} {in_id}->{out_id} NEW (update, old did NOT pass filter)"
-                );
+                debug!("check_edge: edge {edge_table} {in_id}->{out_id} NEW (update)");
             }
 
             // On a create, bind the trigger edge as $__e so the traversals
@@ -313,29 +315,17 @@ impl PatternCompiler {
             }
 
             // Staleness check: if old state already passed the filter → STALE
-            if let Some(ref old) = before_state {
-                if let Some(ref filter) = vp.filter {
-                    if Self::old_passes_filter(db, coalescer, old, filter).await? {
-                        debug!(
-                            "check_vertex: vertex-only pattern {vertex_id} STALE (old passed filter)"
-                        );
-                        continue;
-                    }
-                } else {
-                    // No filter and vertex already existed → STALE (update to existing vertex)
-                    debug!(
-                        "check_vertex: vertex-only pattern {vertex_id} STALE (no filter, update)"
-                    );
-                    continue;
-                }
+            if let Some(ref old) = before_state
+                && Self::is_stale_update(db, coalescer, old, vp.filter.as_deref()).await?
+            {
+                debug!("check_vertex: vertex-only pattern {vertex_id} STALE (update)");
+                continue;
             }
 
             // For creates (before_state=None): check filter if present
             if let Some(ref filter) = vp.filter {
-                let query = format!("RETURN {vertex_id}[WHERE {filter}]");
-                crate::metrics::record_query();
-                let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                if is_absent_or_null(&result) {
+                let query = format!("RETURN array::len({vertex_id}[WHERE {filter}]) > 0");
+                if !Self::eval_bool_query(db, coalescer, query).await? {
                     debug!("check_vertex: vertex-only pattern {vertex_id} does not pass filter");
                     continue;
                 }
@@ -409,29 +399,18 @@ impl PatternCompiler {
             .await?;
 
             // Re-evaluate each connected edge as if it had just been written.
-            for edge_rec in &edge_records {
-                let Some(in_id) = edge_rec.get("in").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(out_id) = edge_rec.get("out").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-
-                match self
-                    .check_edge_with(
-                        db,
-                        coalescer,
-                        edge,
-                        in_id,
-                        out_id,
-                        TriggerContext::VertexTrigger,
-                    )
-                    .await
-                {
+            // Concurrent, not sequential: each is an independent round trip
+            // group, and running them one at a time also starves the
+            // coalescer of anything to batch them with.
+            let checks = edge_records.iter().filter_map(|edge_rec| {
+                let in_id = edge_rec.get("in").and_then(|v| v.as_str())?;
+                let out_id = edge_rec.get("out").and_then(|v| v.as_str())?;
+                Some(self.check_edge_with(db, coalescer, edge, in_id, out_id, TriggerContext::VertexTrigger))
+            });
+            for outcome in futures::future::join_all(checks).await {
+                match outcome {
                     Ok(matches) => results.extend(matches),
-                    Err(e) => {
-                        debug!("check_vertex: check_edge failed for {edge} {in_id}->{out_id}: {e}");
-                    }
+                    Err(e) => debug!("check_vertex: check_edge failed for {edge}: {e}"),
                 }
             }
         }

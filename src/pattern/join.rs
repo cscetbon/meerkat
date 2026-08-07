@@ -22,24 +22,29 @@ impl PatternCompiler {
             out: RecordId,
         }
 
+        // One edge pattern's table is independent of another's, so query them
+        // concurrently; join_all preserves order, matching edge_patterns'.
         let where_clause = Self::where_clause(Self::watermark_predicate(before).as_deref());
-        let mut edge_rows = Vec::new();
-        for ep in &self.edge_patterns {
-            crate::metrics::record_query();
-            let rows: Vec<EdgeRow> = db
-                .query(format!("SELECT in, out FROM {}{where_clause}", ep.edge))
-                .await?
-                .take(0)?;
-            edge_rows.push(
-                rows.into_iter()
-                    .map(|r| match ep.direction {
-                        Direction::Right => (r.src, r.out),
-                        Direction::Left => (r.out, r.src),
-                    })
-                    .collect(),
-            );
-        }
-        Ok(edge_rows)
+        let per_pattern = futures::future::join_all(self.edge_patterns.iter().map(|ep| {
+            let where_clause = &where_clause;
+            async move {
+                crate::metrics::record_query();
+                let rows: Vec<EdgeRow> = db
+                    .query(format!("SELECT in, out FROM {}{where_clause}", ep.edge))
+                    .await?
+                    .take(0)?;
+                Ok::<_, Box<dyn Error + Send + Sync>>(
+                    rows.into_iter()
+                        .map(|r| match ep.direction {
+                            Direction::Right => (r.src, r.out),
+                            Direction::Left => (r.out, r.src),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }))
+        .await;
+        per_pattern.into_iter().collect()
     }
 
     /// Build HashMap indexes keyed by v1 for O(1) join lookups.
