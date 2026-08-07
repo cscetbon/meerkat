@@ -86,7 +86,9 @@ pub(crate) fn build_statements(graph_data: &serde_json::Value, seq: &mut u64) ->
             (from.clone(), to.clone())
         };
         stmts.push(Stmt {
-            sql: format!("RELATE {relation} CONTENT ${name} RETURN BEFORE"),
+            // OR UPDATE: plain RELATE on a duplicate ID still works today
+            // but SurrealDB warns it'll be a hard error in a future version.
+            sql: format!("RELATE OR UPDATE {relation} CONTENT ${name} RETURN BEFORE"),
             binds: vec![(name, content)],
             kind: StmtKind::Edge {
                 table,

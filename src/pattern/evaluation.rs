@@ -264,10 +264,13 @@ impl PatternCompiler {
                 // Run the action (RELATE) and fetch the output fields together.
                 // When the pattern has no actions this degenerates to the plain
                 // output fetch, so both cases cost exactly one round trip.
-                results.push(
-                    self.apply_action_and_fetch_output(db, coalescer, &alias_ids)
-                        .await?,
-                );
+                // `None` means this exact match was already reported before.
+                if let Some(output) = self
+                    .apply_action_and_fetch_output_if_new(db, coalescer, &alias_ids)
+                    .await?
+                {
+                    results.push(output);
+                }
             }
         }
         Ok(results)
@@ -341,7 +344,9 @@ impl PatternCompiler {
             // Vertex matches — build alias map and fetch output
             let mut aliases = HashMap::new();
             aliases.insert(vp.alias.clone(), parse_record_id(vertex_id));
-            results.push(self.apply_action_and_fetch_output(db, coalescer, &aliases).await?);
+            if let Some(output) = self.apply_action_and_fetch_output_if_new(db, coalescer, &aliases).await? {
+                results.push(output);
+            }
             debug!(
                 "check_vertex: vertex-only match for {vertex_id} alias={}",
                 vp.alias

@@ -526,11 +526,11 @@ async fn run_pipeline(
     // could find.
 
     // The poller already streamed everything from this run; the final report
-    // adds only what existed before it started, selected by watermark.
+    // adds only what existed before it started and isn't already reported.
     let mut any_printed = printed.load(Ordering::Relaxed) > 0;
     for c in compilers.iter() {
         for row in c
-            .query_results_before(db, Some(run_start))
+            .query_results_before(db, Some(run_start), true)
             .await
             .unwrap_or_default()
         {

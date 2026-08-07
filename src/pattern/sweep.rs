@@ -181,31 +181,47 @@ impl PatternCompiler {
         &self,
         db: &Surreal<Any>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
-        self.query_results_before(db, None).await
+        // The complete result set, regardless of what's already been printed.
+        self.query_results_before(db, None, false).await
     }
 
     /// As [`query_results`], but when `before` is set returns only matches
-    /// that already existed at that watermark (`created_at` is `READONLY`,
-    /// so a pre-existing match keeps its timestamp even if touched again).
+    /// that already existed at that watermark. `skip_already_reported`
+    /// additionally excludes rows already marked in `_reported`.
     pub async fn query_results_before(
         &self,
         db: &Surreal<Any>,
         before: Option<i64>,
+        skip_already_reported: bool,
     ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
         let ts_filter = Self::watermark_predicate(before);
 
         if !self.actions.is_empty() {
+            // `id` keys the `_reported` lookup below; stripped before returning.
             let select = self.output_select_clause();
             let where_clause = Self::where_clause(ts_filter.as_deref());
             let mut all = Vec::new();
             for action in &self.actions {
                 crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db
-                    .query(format!("SELECT {select} FROM {}{where_clause}", action.edge))
+                    .query(format!("SELECT id, {select} FROM {}{where_clause}", action.edge))
                     .await?
                     .take(0)
                     .unwrap_or_default();
-                all.extend(rows);
+                for mut row in rows {
+                    if skip_already_reported {
+                        let Some(id) = row_id_string(&row) else { continue };
+                        // Defensive: report anything live/catch_up missed.
+                        if self.is_reported(db, &id).await? {
+                            continue;
+                        }
+                        self.mark_reported(db, None, &id).await?;
+                    }
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.remove("id");
+                    }
+                    all.push(row);
+                }
             }
             return Ok(all);
         }
@@ -233,6 +249,9 @@ impl PatternCompiler {
                     };
                     let mut aliases = HashMap::new();
                     aliases.insert(vp.alias.clone(), parse_record_id(&vertex_id_str));
+                    if skip_already_reported && self.is_reported(db, &self.match_key_from_ids(&aliases)).await? {
+                        continue;
+                    }
                     results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);
                 }
             }
@@ -244,6 +263,9 @@ impl PatternCompiler {
         for aliases in self.find_all_matches(&edge_rows) {
             // Check vertex filters before including in results
             if !self.check_vertex_filters(db, None, &aliases).await? {
+                continue;
+            }
+            if skip_already_reported && self.is_reported(db, &self.match_key_from_ids(&aliases)).await? {
                 continue;
             }
             results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);

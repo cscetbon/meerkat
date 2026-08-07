@@ -24,8 +24,87 @@ impl PatternCompiler {
         }
     }
 
+    /// Deterministic identity for a match, independent of which run found it.
+    fn match_key(&self, alias_map: &HashMap<String, String>) -> String {
+        if let Some(action) = self.actions.first() {
+            let from_val = &alias_map[&action.from_alias];
+            let to_val = &alias_map[&action.to_alias];
+            format!("{}:[{}, {}]", action.edge, from_val, to_val)
+        } else {
+            let mut pairs: Vec<_> = alias_map.iter().collect();
+            pairs.sort_by_key(|(a, _)| a.as_str());
+            pairs
+                .iter()
+                .map(|(a, v)| format!("{a}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    }
+
+    /// Atomically claims `key` as reported; `true` only the first time.
+    pub(crate) async fn mark_reported(
+        &self,
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        key: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let key_literal = serde_json::to_string(key)?;
+        let stmt = format!(
+            "UPSERT _reported:['p_{}', {key_literal}] SET reported = true RETURN BEFORE",
+            self.pattern_hash
+        );
+
+        let before = if let Some(c) = coalescer {
+            c.query(vec![stmt], 0, Take::Single).await
+        } else {
+            crate::metrics::record_query();
+            db.query(&stmt)
+                .await?
+                .take::<Option<serde_json::Value>>(0)?
+                .unwrap_or(serde_json::Value::Null)
+        };
+
+        let already_reported = before
+            .get("reported")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(!already_reported)
+    }
+
+    /// Read-only check for `key`, without claiming it.
+    pub(crate) async fn is_reported(
+        &self,
+        db: &Surreal<Any>,
+        key: &str,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let key_literal = serde_json::to_string(key)?;
+        crate::metrics::record_query();
+        let reported: Option<serde_json::Value> = db
+            .query(format!(
+                "SELECT reported FROM ONLY _reported:['p_{}', {key_literal}]",
+                self.pattern_hash
+            ))
+            .await?
+            .take(0)
+            .unwrap_or(None);
+        Ok(reported
+            .and_then(|v| v.get("reported").and_then(|r| r.as_bool()))
+            .unwrap_or(false))
+    }
+
+    /// Same as [`Self::match_key`], from a `RecordId`-typed alias map.
+    pub(crate) fn match_key_from_ids(&self, alias_values: &HashMap<String, RecordId>) -> String {
+        let alias_map: HashMap<_, _> = alias_values
+            .iter()
+            .map(|(a, id)| (a.clone(), id.to_sql()))
+            .collect();
+        self.match_key(&alias_map)
+    }
+
     /// Runs the pattern's actions and fetches match output in one round trip:
     /// separate queries would each re-evaluate the same per-alias SELECT prelude.
+    /// Always runs, regardless of whether this match was already reported —
+    /// see [`Self::apply_action_and_fetch_output_if_new`] for that variant.
     pub(crate) async fn apply_action_and_fetch_output(
         &self,
         db: &Surreal<Any>,
@@ -55,8 +134,10 @@ impl PatternCompiler {
             let to_val = alias_map
                 .get(&action.to_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
+            // OR UPDATE: this action's idempotency relies on re-relating
+            // an existing deterministic ID updating rather than erroring.
             stmts.push(format!(
-                "RELATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content_clause}",
+                "RELATE OR UPDATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content_clause}",
                 edge = action.edge,
             ));
         }
@@ -73,6 +154,24 @@ impl PatternCompiler {
         let row: Option<serde_json::Value> =
             db.query(stmts.join(";\n")).await?.take(return_idx)?;
         Ok(row.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// As [`Self::apply_action_and_fetch_output`], but `None` if this match
+    /// (in this run or a previous one) was already reported.
+    pub(crate) async fn apply_action_and_fetch_output_if_new(
+        &self,
+        db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
+        alias_values: &HashMap<String, RecordId>,
+    ) -> Result<Option<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        let key = self.match_key_from_ids(alias_values);
+        if !self.mark_reported(db, coalescer, &key).await? {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.apply_action_and_fetch_output(db, coalescer, alias_values)
+                .await?,
+        ))
     }
 
     pub fn action_tables(&self) -> Vec<String> {

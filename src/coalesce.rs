@@ -19,7 +19,7 @@ use std::sync::Arc;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tracing::debug;
+use tracing::{debug, error};
 
 /// Upper bound on statements per round trip.
 const MAX_BATCH: usize = 256;
@@ -52,11 +52,19 @@ struct Job {
 #[derive(Clone)]
 pub(crate) struct Coalescer {
     tx: mpsc::UnboundedSender<Job>,
+    /// Test-only: makes the next N flush attempts fail transiently.
+    #[cfg(test)]
+    pub(crate) fail_attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Coalescer {
     pub(crate) fn new(db: Surreal<Any>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+        let fail_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_handle = Arc::clone(&fail_attempts);
+        // Shared via Arc, never Surreal::clone(): each clone opens its own
+        // client session, and a query can race that session's own setup.
+        let db = Arc::new(db);
         tokio::spawn(async move {
             // Bounds how many flush() round trips may be in flight at once;
             // acquiring a permit before spawning blocks batch assembly only
@@ -82,19 +90,23 @@ impl Coalescer {
                 let Ok(permit) = inflight.clone().acquire_owned().await else {
                     break;
                 };
-                let db = db.clone();
+                let db = Arc::clone(&db);
+                let fail = Arc::clone(&fail_handle);
                 tokio::spawn(async move {
-                    flush(&db, batch).await;
+                    flush(&db, batch, &fail).await;
                     drop(permit);
                 });
             }
         });
-        Self { tx }
+        Self {
+            tx,
+            #[cfg(test)]
+            fail_attempts,
+        }
     }
 
     /// Run `stmts` as part of a batch and return the result of statement
-    /// `want`. `Take::Many` yields a JSON array, `Take::Single` a bare value;
-    /// both yield the empty form if the statement failed.
+    /// `want`. Empty only if the statement still fails after `flush`'s retries.
     pub(crate) async fn query(
         &self,
         stmts: Vec<String>,
@@ -116,12 +128,13 @@ fn empty_for(take: Take) -> serde_json::Value {
     }
 }
 
-async fn flush(db: &Surreal<Any>, batch: Vec<Job>) {
-    // Offset of each job's first statement within the combined query.
+/// Combine `batch`'s statements into one query string, returning the offset of
+/// each job's first statement within it.
+fn assemble(batch: &[Job]) -> (String, Vec<usize>) {
     let mut offsets = Vec::with_capacity(batch.len());
     let mut sql = String::new();
     let mut n = 0usize;
-    for job in &batch {
+    for job in batch {
         offsets.push(n);
         for stmt in &job.stmts {
             if n > 0 {
@@ -131,41 +144,153 @@ async fn flush(db: &Surreal<Any>, batch: Vec<Job>) {
             n += 1;
         }
     }
+    (sql, offsets)
+}
 
-    crate::metrics::record_query();
-    let mut response = match db.query(sql).await {
-        Ok(r) => r,
-        Err(e) => {
-            debug!("coalesced batch of {} jobs failed: {e}", batch.len());
-            // Every caller must be answered, or its future hangs forever.
-            for job in batch {
-                let _ = job.reply.send(empty_for(job.take));
+/// Answer one job from `response`, taking the result of its wanted statement.
+fn answer(response: &mut surrealdb::IndexedResults, job: Job, idx: usize) {
+    let value = match job.take {
+        Take::Single => response
+            .take::<Option<serde_json::Value>>(idx)
+            .ok()
+            .flatten()
+            .unwrap_or(serde_json::Value::Null),
+        Take::Many => serde_json::Value::Array(
+            response
+                .take::<Vec<serde_json::Value>>(idx)
+                .unwrap_or_default(),
+        ),
+    };
+    let _ = job.reply.send(value);
+}
+
+/// Runs one batch as a round trip, retrying failures instead of fabricating
+/// results — callers treat the reply as data, so a fabricated empty on a
+/// transient error silently loses or "unreports" a real match.
+async fn flush(db: &Surreal<Any>, mut batch: Vec<Job>, fail_attempts: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+    use tokio_retry::strategy::{ExponentialBackoff, jitter};
+
+    let mut strategy = ExponentialBackoff::from_millis(100)
+        .max_delay(std::time::Duration::from_secs(5))
+        .map(jitter)
+        .take(8);
+
+    loop {
+        let (sql, offsets) = assemble(&batch);
+
+        let inject = fail_attempts
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+
+        crate::metrics::record_query();
+        let result = if inject {
+            Err(surrealdb::Error::internal("injected test failure".to_string()))
+        } else {
+            db.query(&sql).await
+        };
+
+        let mut response = match result {
+            Ok(r) => r,
+            Err(e) => match strategy.next() {
+                Some(delay) => {
+                    debug!("coalesced batch of {} jobs failed, retrying: {e}", batch.len());
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                None => {
+                    error!(
+                        "coalesced batch of {} jobs failed after retries, \
+                         answering empty: {e}",
+                        batch.len()
+                    );
+                    // Every caller must be answered, or its future hangs forever.
+                    for job in batch {
+                        let _ = job.reply.send(empty_for(job.take));
+                    }
+                    return;
+                }
+            },
+        };
+
+        // Per-statement failures live inside an otherwise-Ok response. Answer
+        // the jobs whose statements all succeeded; retry the rest as a new,
+        // smaller batch (each job's statements are a self-contained unit).
+        let failed: HashMap<usize, _> = response.take_errors();
+        if failed.is_empty() {
+            for (job, offset) in batch.into_iter().zip(offsets) {
+                let idx = offset + job.want;
+                answer(&mut response, job, idx);
             }
             return;
         }
-    };
 
-    // Per-statement failures live inside an otherwise-Ok response.
-    let failed: HashMap<usize, _> = response.take_errors();
-
-    for (job, offset) in batch.into_iter().zip(offsets) {
-        let idx = offset + job.want;
-        let value = if failed.contains_key(&idx) {
-            empty_for(job.take)
-        } else {
-            match job.take {
-                Take::Single => response
-                    .take::<Option<serde_json::Value>>(idx)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(serde_json::Value::Null),
-                Take::Many => serde_json::Value::Array(
-                    response
-                        .take::<Vec<serde_json::Value>>(idx)
-                        .unwrap_or_default(),
-                ),
+        let mut retry = Vec::new();
+        for (job, offset) in batch.into_iter().zip(offsets) {
+            let job_failed = (offset..offset + job.stmts.len()).any(|i| failed.contains_key(&i));
+            if job_failed {
+                retry.push(job);
+            } else {
+                let idx = offset + job.want;
+                answer(&mut response, job, idx);
             }
-        };
-        let _ = job.reply.send(value);
+        }
+        match strategy.next() {
+            Some(delay) => {
+                debug!(
+                    "{} of a coalesced batch's statements failed, retrying \
+                     {} affected jobs: {:?}",
+                    failed.len(),
+                    retry.len(),
+                    failed.values().next()
+                );
+                tokio::time::sleep(delay).await;
+                batch = retry;
+            }
+            None => {
+                error!(
+                    "{} coalesced jobs still failing after retries, answering \
+                     empty: {:?}",
+                    retry.len(),
+                    failed.values().next()
+                );
+                for job in retry {
+                    let _ = job.reply.send(empty_for(job.take));
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::testutil::test_db;
+    use std::sync::atomic::Ordering;
+
+    /// A transient failure must be retried, not answered with a fabricated
+    /// empty result — callers treat the reply as real data.
+    #[tokio::test]
+    async fn transient_flush_failure_is_retried_not_fabricated_as_empty() {
+        let db = test_db().await;
+        db.query("CREATE probe:1 SET v = 7").await.unwrap();
+
+        let c = Coalescer::new(db.clone());
+        c.fail_attempts.store(1, Ordering::Relaxed);
+
+        let v = c
+            .query(
+                vec!["RETURN (SELECT VALUE v FROM ONLY probe:1)".to_string()],
+                0,
+                Take::Single,
+            )
+            .await;
+        assert_eq!(
+            v,
+            serde_json::json!(7),
+            "a query whose first flush attempt failed transiently must still \
+             return the real result, not a fabricated empty one"
+        );
     }
 }

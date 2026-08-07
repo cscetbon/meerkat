@@ -2669,7 +2669,7 @@ async fn test_query_results_before_watermark_selects_only_preexisting() {
     assert_eq!(all.len(), 2, "both matches exist overall");
 
     let preexisting = compiler
-        .query_results_before(&db, Some(run_start))
+        .query_results_before(&db, Some(run_start), false)
         .await
         .unwrap();
     assert_eq!(
@@ -2681,5 +2681,97 @@ async fn test_query_results_before_watermark_selects_only_preexisting() {
     assert_eq!(
         preexisting[0]["movie"], "Unforgiven",
         "re-touching a pre-existing match must not reset its created_at"
+    );
+}
+
+/// A persistent DB across two process runs must not re-announce a match
+/// `catch_up`'s stale checkpoint re-sweeps from run 1.
+#[tokio::test]
+async fn test_catch_up_does_not_reannounce_a_match_from_a_previous_run() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    // Run 1: catch_up on an empty DB, then ingestion.
+    let run1_catch_up = compiler.catch_up(&db).await.unwrap();
+    assert_eq!(run1_catch_up.len(), 0, "nothing exists yet");
+
+    db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+    db.query("RELATE person:1->acted_in:[person:1, movie:1]->movie:1")
+        .await
+        .unwrap();
+    db.query("RELATE person:1->directed:[person:1, movie:1]->movie:1")
+        .await
+        .unwrap();
+
+    // The live poller finds this via check_edge as the completing edge arrives.
+    let live = compiler
+        .check_edge(
+            &db,
+            "directed",
+            "person:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1, "run 1's live path reports the match once");
+
+    // Run 2: a new process, same DB. catch_up must not re-announce this.
+    let run2_catch_up = compiler.catch_up(&db).await.unwrap();
+    assert_eq!(
+        run2_catch_up.len(),
+        0,
+        "a match already reported in a previous run must not be reported \
+         again just because the process restarted, got {run2_catch_up:?}"
+    );
+}
+
+/// A transient coalescer batch failure must not make an already-claimed
+/// match look new again.
+#[tokio::test]
+async fn test_transient_batch_failure_does_not_unreport_a_match() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + p->acted_and_directed->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    // Already claimed once.
+    let key = "acted_and_directed:[person:1, movie:1]";
+    assert!(
+        compiler.mark_reported(&db, None, key).await.unwrap(),
+        "first claim is new"
+    );
+
+    // Re-checked, but the coalesced round trip fails transiently.
+    let coalescer = crate::coalesce::Coalescer::new(db.clone());
+    coalescer
+        .fail_attempts
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        !compiler
+            .mark_reported(&db, Some(&coalescer), key)
+            .await
+            .unwrap(),
+        "a transient batch failure must not make an already-reported match \
+         look new — that is exactly the cross-run duplicate bug"
     );
 }
