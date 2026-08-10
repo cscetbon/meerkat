@@ -134,10 +134,13 @@ impl PatternCompiler {
             let to_val = alias_map
                 .get(&action.to_alias)
                 .unwrap_or_else(|| panic!("Unknown alias '{}' in action", action.to_alias));
+            // Swaps for a reverse-arrow action (`to<-edge<-from`) so the
+            // created edge points the way the arrow visually indicates.
+            let (rel_from, rel_to) = action.relate_endpoints(from_val, to_val);
             // OR UPDATE: this action's idempotency relies on re-relating
             // an existing deterministic ID updating rather than erroring.
             stmts.push(format!(
-                "RELATE OR UPDATE {from_val}->{edge}:[{from_val}, {to_val}]->{to_val}{content_clause}",
+                "RELATE OR UPDATE {rel_from}->{edge}:[{rel_from}, {rel_to}]->{rel_to}{content_clause}",
                 edge = action.edge,
             ));
         }

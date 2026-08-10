@@ -3138,3 +3138,101 @@ fn test_compile_defines_timestamp_fields_on_every_edge_alternative() {
         );
     }
 }
+
+// --- ActionPattern.direction: `+ m<-acted_and_directed<-p` ---
+//
+// The parser has always captured which arrow the action was written with,
+// but action_compile.rs ignored it and always RELATEd from_alias->edge->to_alias
+// in textual order — so a reverse-arrow action created its edge backwards
+// relative to what the arrow visually indicates.
+
+/// A reverse-arrow action (`m<-edge<-p`) must create the edge pointing the
+/// way the arrow indicates (person -> movie), not in textual left-to-right
+/// order (which would be movie -> person).
+#[tokio::test]
+async fn test_action_reverse_arrow_creates_correctly_directed_edge() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + m<-acted_and_directed<-p
+                / -> m as movieId, p as personId
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+    db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+    db.query("RELATE person:1->directed->movie:1").await.unwrap();
+    compiler.catch_up(&db).await.unwrap();
+
+    let mut res = db
+        .query("SELECT in, out FROM ONLY acted_and_directed LIMIT 1")
+        .await
+        .unwrap();
+    let row: Option<serde_json::Value> = res.take(0).unwrap();
+    let row = row.expect("action edge should have been created");
+    assert_eq!(
+        row["in"], "person:1",
+        "the arrow m<-edge<-p points from p to m, so the edge's `in` \
+         (RELATE source) must be person, not movie"
+    );
+    assert_eq!(
+        row["out"], "movie:1",
+        "the arrow m<-edge<-p points from p to m, so the edge's `out` \
+         (RELATE target) must be movie, not person"
+    );
+}
+
+/// The final report's dedup (`query_results_before`'s action-table branch,
+/// which reconstructs from/to aliases from the stored edge's `in`/`out`)
+/// must recognize a reverse-arrow action's match as already-reported using
+/// the exact same key the live path claimed — otherwise fixing the RELATE
+/// direction alone would silently break dedup and re-report the match.
+#[tokio::test]
+async fn test_action_reverse_arrow_no_duplicate_final_report() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    m:movie<-acted_in<-p:person->directed->m:movie
+                    + m<-acted_and_directed<-p
+                / -> m as movieId, p as personId
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'").await.unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'").await.unwrap();
+    db.query("RELATE person:1->acted_in->movie:1").await.unwrap();
+    db.query("RELATE person:1->directed->movie:1").await.unwrap();
+
+    // catch_up's live path marks the match reported via the alias-based key.
+    let live_matches = compiler.catch_up(&db).await.unwrap();
+    assert_eq!(live_matches.len(), 1, "catch_up should find the one match");
+    assert_eq!(count_results(&db, "acted_and_directed").await, 1);
+
+    // The final report must recognize it as already reported, not re-report
+    // it a second time under a mismatched key.
+    let final_report = compiler
+        .query_results_before(&db, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_report.len(),
+        0,
+        "the reverse-arrow match was already reported by catch_up; the \
+         final report's read-back dedup key must match it, not re-report it"
+    );
+    assert_eq!(
+        count_results(&db, "acted_and_directed").await,
+        1,
+        "no duplicate action edge should have been created"
+    );
+}

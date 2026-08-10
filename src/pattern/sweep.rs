@@ -245,9 +245,14 @@ impl PatternCompiler {
                             .and_then(|v| v.as_str())
                             .zip(row.get("out").and_then(|v| v.as_str()));
                         if let Some((in_id, out_id)) = ids {
+                            // Recovers (from, to) from the stored edge's own
+                            // (in, out) — `relate_endpoints` is self-inverse,
+                            // so this is the exact reverse of how the write
+                            // path derived (in, out) from (from, to).
+                            let (from_id, to_id) = action.relate_endpoints(in_id, out_id);
                             let aliases = HashMap::from([
-                                (action.from_alias.clone(), parse_record_id(in_id)),
-                                (action.to_alias.clone(), parse_record_id(out_id)),
+                                (action.from_alias.clone(), parse_record_id(from_id)),
+                                (action.to_alias.clone(), parse_record_id(to_id)),
                             ]);
                             let key = self.match_key_from_ids(&aliases);
                             // Claims the key; defensively reports anything

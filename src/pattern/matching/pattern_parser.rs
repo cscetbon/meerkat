@@ -28,7 +28,6 @@ pub(crate) fn parse_patterns(
                (?P<edge_single>\w+)
            )
            (?:\[WHERE\s+(?P<edge_filter>[^\]]+)\])?
-           (?:\(\s*WHERE\s+(?P<condition>[^)]*)\))?
            (?P<direction2><-|->)
            (?:(?P<v2_alias>\w+):)?
            (?P<v2_table>\w+)
@@ -63,9 +62,6 @@ pub(crate) fn parse_patterns(
                 };
 
             let edge_filter = get_capture(&captures, "edge_filter");
-            // Note: the `condition` capture group is intentionally still matched by the
-            // regex (removing it risks destabilizing the surrounding pattern) but its
-            // value is no longer stored — nothing read it.
             let v2_alias = get_capture(&captures, "v2_alias");
             let v2_table = get_capture(&captures, "v2_table").unwrap();
             let v2_filter = get_capture(&captures, "v2_filter");
