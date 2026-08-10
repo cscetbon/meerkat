@@ -148,13 +148,14 @@ impl PatternCompiler {
         stmts
     }
 
-    /// Returns the unique input edge table names from the pattern.
+    /// Returns the unique input edge table names from the pattern, including
+    /// every alternative for a `(a, b, ...)` multi-type edge pattern.
     pub fn input_edge_tables(&self) -> Vec<String> {
         let mut tables: Vec<String> = self
             .edge_patterns
             .iter()
             .filter(|ep| !ep.is_wildcard)
-            .map(|ep| ep.edge.clone())
+            .flat_map(|ep| ep.edge_alternatives.clone())
             .collect();
         tables.sort();
         tables.dedup();

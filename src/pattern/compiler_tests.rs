@@ -2770,3 +2770,371 @@ async fn test_transient_batch_failure_does_not_unreport_a_match() {
          look new — that is exactly the cross-run duplicate bug"
     );
 }
+
+// --- edge_alternatives: `person->(rated, disliked)->movie` ---
+//
+// The parser has always captured every comma-separated alternative into
+// `EdgePattern.edge_alternatives`, but every matcher used to read only the
+// first one (`ep.edge`). These tests pin that a touched edge using ANY
+// listed alternative — not just the first — participates in matching.
+
+/// Single-edge pattern: the trigger-match gate (`check_edge_with`) must
+/// accept a touched edge whose table is a non-primary alternative.
+#[tokio::test]
+async fn test_edge_alternatives_gate_accepts_non_primary_type() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Only the second alternative is ever written — never "rated".
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    let results = compiler
+        .check_edge(
+            &db,
+            "disliked",
+            "person:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "a touched edge on the second listed alternative type must match"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// Two-edge pattern: when the OTHER pattern is the trigger, resolving the
+/// alternatives pattern's already-known-both-endpoints existence check
+/// (`check_remaining_db`'s known/known branch) must look across every
+/// alternative edge table, not just the primary one.
+#[tokio::test]
+async fn test_edge_alternatives_completing_piece_known_both_endpoints() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie
+                    p:person->watched->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Pre-existing edge uses the second alternative, never "rated".
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    // Trigger the *other* pattern; check_remaining_db must resolve the
+    // alternatives pattern by traversing across all its alternatives.
+    db.query("RELATE person:1->watched->movie:1")
+        .await
+        .unwrap();
+    let results = compiler
+        .check_edge(
+            &db,
+            "watched",
+            "person:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "the completing-piece check must see the pre-existing edge even \
+         though it used a non-primary alternative type"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// Three-vertex pattern, forward traversal: when only one endpoint of the
+/// alternatives pattern is known, resolving the unknown endpoint
+/// (`check_remaining_db`'s forward-traversal branch) must traverse across
+/// every alternative edge table.
+#[tokio::test]
+async fn test_edge_alternatives_forward_traversal_resolves_unknown_endpoint() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->owns->d:device
+                    p:person->(rated, disliked)->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE device:1 SET label = 'TV'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Only the second alternative exists; m is not yet bound by the trigger.
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    let results = compiler
+        .check_edge(
+            &db,
+            "owns",
+            "person:1",
+            "device:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "resolving the unbound movie alias must traverse every alternative \
+         edge type, not just the primary one"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// Same as the forward case, but the alternatives pattern's known endpoint
+/// is on the "out" side, exercising `check_remaining_db`'s backward
+/// (`<-`) traversal branch instead.
+#[tokio::test]
+async fn test_edge_alternatives_backward_traversal_resolves_unknown_endpoint() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    x:viewer->watched_alt->m:movie
+                    p:person->(rated, disliked)->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE viewer:1 SET name = 'Someone'")
+        .await
+        .unwrap();
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Only the second alternative exists; p is not yet bound by the trigger.
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    let results = compiler
+        .check_edge(
+            &db,
+            "watched_alt",
+            "viewer:1",
+            "movie:1",
+            TriggerContext::EdgeTrigger { before_state: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "resolving the unbound person alias must traverse every alternative \
+         edge type via the backward branch"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// `check_vertex`'s reconnection query (used to re-check a vertex-filtered
+/// edge pattern) must also traverse across every alternative edge type when
+/// rediscovering the vertex's connected edges.
+#[tokio::test]
+async fn test_edge_alternatives_check_vertex_reconnects_via_non_primary_type() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie[WHERE is_flagged == true]
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven', is_flagged = false")
+        .await
+        .unwrap();
+    // Only the second alternative exists.
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    db.query("UPDATE movie:1 SET is_flagged = true")
+        .await
+        .unwrap();
+    let results = compiler
+        .check_vertex(&db, "movie:1", Some(serde_json::json!({"is_flagged": false})))
+        .await
+        .unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "check_vertex must rediscover the connected edge via its \
+         non-primary alternative type"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// Historical fallback (`join.rs`, reached via `query_results()` for
+/// action-less/vertex-pattern-less patterns): the FROM-clause query used to
+/// collect edge rows must cover every alternative edge table too.
+#[tokio::test]
+async fn test_edge_alternatives_join_fallback_covers_every_alternative() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Only the second alternative exists — never "rated".
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    let results = compiler.query_results(&db).await.unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "the join.rs fallback must find edges written under any \
+         alternative type, not just the primary one"
+    );
+    assert_eq!(results[0]["person"], "Clint");
+}
+
+/// The checkpoint sweep (`catch_up`) walks `input_edge_tables()` to know
+/// which tables to SELECT from; that list must include every alternative
+/// table, not just the primary one, or a pre-existing edge on a non-primary
+/// alternative is invisible to the historical sweep.
+#[tokio::test]
+async fn test_edge_alternatives_catch_up_sweeps_every_alternative_table() {
+    let db = test_db().await;
+
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .unwrap();
+    compiler.execute(&db).await.unwrap();
+
+    db.query("CREATE person:1 SET name = 'Clint'")
+        .await
+        .unwrap();
+    db.query("CREATE movie:1 SET title = 'Unforgiven'")
+        .await
+        .unwrap();
+    // Pre-exists before any sweep — never written as "rated".
+    db.query("RELATE person:1->disliked->movie:1")
+        .await
+        .unwrap();
+
+    let matches = compiler.catch_up(&db).await.unwrap();
+    assert_eq!(
+        matches.len(),
+        1,
+        "catch_up must sweep the non-primary alternative table too"
+    );
+    assert_eq!(count_results(&db, "engaged").await, 1);
+}
+
+/// DDL: `compile()` must define `created_at`/`updated_at` on every
+/// alternative edge table, not just the primary one — otherwise a write to
+/// the non-primary table has no timestamp fields to populate.
+#[test]
+fn test_compile_defines_timestamp_fields_on_every_edge_alternative() {
+    let compiler = PatternCompiler::new(
+        r#"
+                /
+                    p:person->(rated, disliked)->m:movie
+                    + p->engaged->m
+                / -> m.title as movie, p.name as person
+            "#,
+    )
+    .expect("Should parse");
+
+    let statements = compiler.compile();
+
+    for table in ["rated", "disliked"] {
+        assert!(
+            statements
+                .iter()
+                .any(|s| s.contains(&format!("DEFINE FIELD OVERWRITE created_at ON TABLE {table}"))),
+            "Missing created_at on alternative edge table {table}"
+        );
+        assert!(
+            statements
+                .iter()
+                .any(|s| s.contains(&format!("DEFINE FIELD OVERWRITE updated_at ON TABLE {table}"))),
+            "Missing updated_at on alternative edge table {table}"
+        );
+    }
+}

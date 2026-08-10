@@ -34,6 +34,25 @@ pub struct EdgePattern {
     pub v2_filter: Option<String>,
 }
 
+impl EdgePattern {
+    /// Whether `table` is one of this pattern's accepted edge types — either
+    /// the wildcard, or any of the listed alternatives (a single-type
+    /// pattern's `edge_alternatives` holds exactly `[edge]`).
+    pub fn accepts_edge_table(&self, table: &str) -> bool {
+        self.is_wildcard || self.edge_alternatives.iter().any(|e| e == table)
+    }
+
+    /// SurrealQL graph-traversal hop syntax for this pattern's edge type(s):
+    /// a bare table name for a single type or the wildcard `?`, or
+    /// `(a, b, ...)` when multiple alternatives share one hop.
+    pub fn edge_hop(&self) -> String {
+        match self.edge_alternatives.len() {
+            0 | 1 => self.edge.clone(),
+            _ => format!("({})", self.edge_alternatives.join(", ")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VertexPattern {
     pub alias: String,

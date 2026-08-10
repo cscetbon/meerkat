@@ -29,8 +29,17 @@ impl PatternCompiler {
             let where_clause = &where_clause;
             async move {
                 crate::metrics::record_query();
+                // `edge_alternatives` holds `[edge]` for a single-type pattern
+                // and every listed alternative for a multi-type one; a
+                // wildcard pattern has none, so fall back to `ep.edge` (its
+                // "?" — already unsupported here, unchanged from before).
+                let targets = if ep.edge_alternatives.is_empty() {
+                    ep.edge.clone()
+                } else {
+                    ep.edge_alternatives.join(", ")
+                };
                 let rows: Vec<EdgeRow> = db
-                    .query(format!("SELECT in, out FROM {}{where_clause}", ep.edge))
+                    .query(format!("SELECT in, out FROM {targets}{where_clause}"))
                     .await?
                     .take(0)?;
                 Ok::<_, Box<dyn Error + Send + Sync>>(

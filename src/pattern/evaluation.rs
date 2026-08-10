@@ -1,7 +1,7 @@
 use super::compiler::{PatternCompiler, TriggerContext};
 use crate::coalesce::{Coalescer, Take};
 use super::matching::types::Direction;
-use crate::utils::{is_absent_or_null, parse_record_id};
+use crate::utils::{is_absent_or_null, parse_record_id, row_id_string};
 use std::collections::HashMap;
 use std::error::Error;
 use surrealdb::Surreal;
@@ -191,9 +191,10 @@ impl PatternCompiler {
         let mut results = Vec::new();
 
         for (trigger_idx, ep) in self.edge_patterns.iter().enumerate() {
-            // Only consider edge patterns that match the trigger edge's table.
-            // For wildcard patterns, any edge table is accepted.
-            if !ep.is_wildcard && ep.edge != edge_table {
+            // Only consider edge patterns that match the trigger edge's table
+            // (any of its listed alternatives). Wildcard patterns accept any
+            // edge table.
+            if !ep.accepts_edge_table(edge_table) {
                 continue;
             }
 
@@ -386,8 +387,8 @@ impl PatternCompiler {
             }
 
             // Find connected edges via traversals (Rule 4), both directions
-            // relative to this vertex.
-            let edge = &ep.edge;
+            // relative to this vertex, across every alternative edge type.
+            let edge = ep.edge_hop();
             let edge_records = Self::run_traversal(
                 db,
                 coalescer,
@@ -402,10 +403,26 @@ impl PatternCompiler {
             // Concurrent, not sequential: each is an independent round trip
             // group, and running them one at a time also starves the
             // coalescer of anything to batch them with.
-            let checks = edge_records.iter().filter_map(|edge_rec| {
-                let in_id = edge_rec.get("in").and_then(|v| v.as_str())?;
-                let out_id = edge_rec.get("out").and_then(|v| v.as_str())?;
-                Some(self.check_edge_with(db, coalescer, edge, in_id, out_id, TriggerContext::VertexTrigger))
+            //
+            // The edge's own table (not the pattern's `edge_hop()`, which may
+            // be a multi-type "(a, b)" traversal spec) is read back from each
+            // record's own id, so a re-check on a non-primary alternative
+            // still passes the correct literal table to `check_edge_with`.
+            // Collected as owned strings first so they outlive the futures
+            // built from them below (each future borrows its own table/id).
+            let touched: Vec<(String, String, String)> = edge_records
+                .iter()
+                .filter_map(|edge_rec| {
+                    let table = row_id_string(edge_rec)?
+                        .split_once(':')
+                        .map(|(t, _)| t.to_string())?;
+                    let in_id = edge_rec.get("in").and_then(|v| v.as_str())?.to_string();
+                    let out_id = edge_rec.get("out").and_then(|v| v.as_str())?.to_string();
+                    Some((table, in_id, out_id))
+                })
+                .collect();
+            let checks = touched.iter().map(|(table, in_id, out_id)| {
+                self.check_edge_with(db, coalescer, table, in_id, out_id, TriggerContext::VertexTrigger)
             });
             for outcome in futures::future::join_all(checks).await {
                 match outcome {
@@ -499,7 +516,7 @@ impl PatternCompiler {
                     // Hot path: one of these per touched edge.
                     let query = format!(
                         "RETURN {out_id} IN {in_id}->{edge}{where_clause}->{out_table}",
-                        edge = ep.edge,
+                        edge = ep.edge_hop(),
                     );
                     let (stmts, idx) = Self::with_ts_let(ts_let, query);
                     let result = Self::run_traversal(db, coalescer, stmts, idx).await?;
@@ -521,7 +538,7 @@ impl PatternCompiler {
                         (Some(in_id), None) => (
                             format!(
                                 "RETURN {in_id}->{edge}{where_clause}->{out_table}",
-                                edge = ep.edge,
+                                edge = ep.edge_hop(),
                             ),
                             match ep.direction {
                                 Direction::Right => v2_alias,
@@ -531,7 +548,7 @@ impl PatternCompiler {
                         (None, Some(out_id)) => (
                             format!(
                                 "RETURN {out_id}<-{edge}{where_clause}<-{in_table}",
-                                edge = ep.edge,
+                                edge = ep.edge_hop(),
                             ),
                             match ep.direction {
                                 Direction::Right => v1_alias,
