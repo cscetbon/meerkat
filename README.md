@@ -19,9 +19,7 @@ proven correct.
 ## Quick start
 
 ```bash
-cargo build --release
-
-./target/release/meerkat \
+cargo run --release -- \
   --config meerkat.yml \
   --variable movie_file=/path/to/movies.csv \
   --variable rating_file=/path/to/ratings.csv
