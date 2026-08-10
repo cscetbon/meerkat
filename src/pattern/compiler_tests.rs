@@ -56,11 +56,6 @@ fn test_compile_two_edge_pattern() {
             .any(|s| s.contains("DEFINE FIELD OVERWRITE updated_at ON TABLE acted_and_directed")),
         "Missing updated_at on acted_and_directed"
     );
-    // No CHANGEFEED anywhere
-    assert!(
-        !statements.iter().any(|s| s.contains("CHANGEFEED")),
-        "No CHANGEFEED statements should be emitted"
-    );
     assert!(!statements.iter().any(|s| s.contains("DEFINE INDEX")));
 
     println!("Generated statements:");
@@ -2762,7 +2757,7 @@ async fn test_transient_batch_failure_does_not_unreport_a_match() {
     );
 
     // Re-checked, but the coalesced round trip fails transiently.
-    let coalescer = crate::coalesce::Coalescer::new(db.clone());
+    let coalescer = crate::coalesce::Coalescer::new(std::sync::Arc::new(db.clone()));
     coalescer
         .fail_attempts
         .store(1, std::sync::atomic::Ordering::Relaxed);

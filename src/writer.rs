@@ -210,7 +210,7 @@ const BATCH_SIZE: usize = 256;
 
 /// Accumulates statements across records and flushes them in batches.
 pub(crate) struct Batcher {
-    db: Surreal<Any>,
+    db: Arc<Surreal<Any>>,
     touched_edges: TouchedEdgeMap,
     touched_vertices: TouchedVertexMap,
     buffer: Vec<Stmt>,
@@ -219,7 +219,7 @@ pub(crate) struct Batcher {
 
 impl Batcher {
     pub(crate) fn new(
-        db: Surreal<Any>,
+        db: Arc<Surreal<Any>>,
         touched_edges: TouchedEdgeMap,
         touched_vertices: TouchedVertexMap,
     ) -> Self {
@@ -377,11 +377,11 @@ mod tests {
 
     #[tokio::test]
     async fn batcher_flushes_at_threshold_and_on_finish() {
-        let db = test_db().await;
+        let db = Arc::new(test_db().await);
         let te: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
         let tv: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
-        let mut b = Batcher::new(db.clone(), te.clone(), tv.clone());
+        let mut b = Batcher::new(Arc::clone(&db), te.clone(), tv.clone());
         // 300 vertex statements > BATCH_SIZE (256) → one automatic flush.
         for i in 0..300 {
             let gd = serde_json::json!({

@@ -58,13 +58,14 @@ pub(crate) struct Coalescer {
 }
 
 impl Coalescer {
-    pub(crate) fn new(db: Surreal<Any>) -> Self {
+    pub(crate) fn new(db: Arc<Surreal<Any>>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
         let fail_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fail_handle = Arc::clone(&fail_attempts);
-        // Shared via Arc, never Surreal::clone(): each clone opens its own
-        // client session, and a query can race that session's own setup.
-        let db = Arc::new(db);
+        // `db` is already the run's one shared session (see main.rs) — every
+        // clone below is a cheap `Arc::clone`, never `Surreal::clone()`,
+        // which would open a new client session and risk a query racing
+        // that new session's own (asynchronous) setup.
         tokio::spawn(async move {
             // Bounds how many flush() round trips may be in flight at once;
             // acquiring a permit before spawning blocks batch assembly only
@@ -269,10 +270,10 @@ mod tests {
     /// empty result — callers treat the reply as real data.
     #[tokio::test]
     async fn transient_flush_failure_is_retried_not_fabricated_as_empty() {
-        let db = test_db().await;
+        let db = Arc::new(test_db().await);
         db.query("CREATE probe:1 SET v = 7").await.unwrap();
 
-        let c = Coalescer::new(db.clone());
+        let c = Coalescer::new(Arc::clone(&db));
         c.fail_attempts.store(1, Ordering::Relaxed);
 
         let v = c

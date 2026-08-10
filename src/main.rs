@@ -289,7 +289,7 @@ async fn drain_and_match(
 /// parameters separately through `run_poller` and the tail drain.
 #[derive(Clone)]
 struct MatchRun {
-    db: Surreal<Any>,
+    db: Arc<Surreal<Any>>,
     compilers: Arc<Vec<PatternCompiler>>,
     coalescer: coalesce::Coalescer,
     touched_edges: TouchedEdgeMap,
@@ -409,6 +409,10 @@ async fn run_pipeline(
             Err(e) => error!("initial catch_up sweep failed: {e}"),
         }
     }
+
+    // One session clone for the whole run; every other `.clone()` below is
+    // then a cheap `Arc` refcount bump instead of a new SDK session.
+    let db: Arc<Surreal<Any>> = Arc::new(db.clone());
 
     let touched_edges: TouchedEdgeMap = Arc::new(Mutex::new(HashMap::new()));
     let touched_vertices: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
@@ -530,7 +534,7 @@ async fn run_pipeline(
     // adds only what existed before it started and isn't already reported.
     let mut any_printed = printed.load(Ordering::Relaxed) > 0;
     let final_reports = futures::future::join_all(
-        compilers.iter().map(|c| c.query_results_before(db, Some(run_start), true)),
+        compilers.iter().map(|c| c.query_results_before(&db, Some(run_start), true)),
     )
     .await;
     for rows in final_reports {
@@ -544,7 +548,7 @@ async fn run_pipeline(
     }
 
     // The return value is the full result set, historical rows included.
-    let historical = futures::future::join_all(compilers.iter().map(|c| c.query_results(db))).await;
+    let historical = futures::future::join_all(compilers.iter().map(|c| c.query_results(&db))).await;
     let mut results = Vec::new();
     for rows in historical {
         results.extend(rows.unwrap_or_default());
