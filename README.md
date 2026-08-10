@@ -57,7 +57,7 @@ see sources, filters, and patterns together.
 The design and implementation are covered in depth in two blog posts:
 
 - [Detecting connections as they form: an introduction to streaming graph pattern matching](https://edgebound.hashnode.dev/detecting-connections-as-they-form-an-introduction-to-streaming-graph-pattern-matching)
-- [Building the Engine: What Actually Happens When You Run It](./blog/02-incremental-graph-matching-implementation.md) — the follow-up post that walks through this exact codebase against a real 62K-row dataset
+- [Building the Engine: What Actually Happens When You Run It](https://edgebound.hashnode.dev/building-the-engine-what-actually-happens-when-you-run-it) — the follow-up post that walks through this exact codebase against a real 62K-row dataset
 
 ## What's rough
 
