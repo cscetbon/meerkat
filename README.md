@@ -1,5 +1,7 @@
 # meerkat
 
+![meerkat](./assets/meerkat-banner.png)
+
 **meerkat** is a streaming, incremental graph pattern matching engine built on
 top of [SurrealDB](https://surrealdb.com). It ingests data as a stream of
 vertices and edges, builds a labeled property graph, and detects the instant a
