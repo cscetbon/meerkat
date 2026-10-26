@@ -4,7 +4,7 @@
 //! Content is *bound*, never interpolated: inlining a multi-KB record into the
 //! statement text forces the server to re-parse it on every write.
 
-use crate::utils::{backoff_strategy, get_node_id, is_absent_or_null};
+use crate::utils::{backoff_strategy, get_node_id};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,7 +78,7 @@ pub(crate) fn build_statements(graph_data: &serde_json::Value, seq: &mut u64) ->
         let name = format!("c{seq}");
         *seq += 1;
         let relation = format!("{from}{direction}{id}{direction}{to}");
-        let table = id.split_once(':').map(|(t, _)| t).unwrap_or("").to_string();
+        let table = id.split_once(':').map_or("", |(t, _)| t).to_string();
         let (in_id, out_id) = if direction == "<-" {
             (to.clone(), from.clone())
         } else {
@@ -159,11 +159,9 @@ pub(crate) async fn flush(
     // Without this, a failed write would be recorded as a successful one with
     // before_state = None, and the matcher would treat it as a new entity.
     let failed = response.take_errors();
-    if !failed.is_empty() {
-        for (idx, err) in &failed {
-            let sql = stmts.get(*idx).map(|s| s.sql.as_str()).unwrap_or("?");
-            error!("Statement {idx} failed: {err} — {sql}");
-        }
+    for (idx, err) in &failed {
+        let sql = stmts.get(*idx).map_or("?", |s| s.sql.as_str());
+        error!("Statement {idx} failed: {err} — {sql}");
     }
 
     // Collect updates locally first so each touched map is locked exactly
@@ -175,11 +173,7 @@ pub(crate) async fn flush(
             continue;
         }
         let before: Option<serde_json::Value> = response.take(idx).unwrap_or(None);
-        let before_state = if is_absent_or_null(&before) {
-            None
-        } else {
-            before
-        };
+        let before_state = before.filter(|v| !v.is_null());
         match &stmt.kind {
             StmtKind::Vertex { id } => {
                 new_vertices.push((id.clone(), before_state));

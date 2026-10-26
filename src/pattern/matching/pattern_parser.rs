@@ -2,7 +2,7 @@ use super::error::PatternMatcherError;
 use super::types::{AliasInfo, Direction, EdgePattern, VertexPattern};
 use crate::pattern::{action::ActionPattern, output::OutputMapping};
 use pcre2::bytes::Regex;
-use std::error::Error;
+use crate::utils::BoxError;
 
 fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> {
     captures
@@ -12,7 +12,7 @@ fn get_capture(captures: &pcre2::bytes::Captures, name: &str) -> Option<String> 
 
 pub(crate) fn parse_patterns(
     pattern_strs: &[String],
-) -> Result<Vec<EdgePattern>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<EdgePattern>, BoxError> {
     let mut patterns = Vec::new();
     let edge_pattern_regex = Regex::new(
         r#"(?x)
@@ -86,7 +86,7 @@ pub(crate) fn parse_patterns(
 
 pub(crate) fn parse_vertex_patterns(
     pattern_strs: &[String],
-) -> Result<Vec<VertexPattern>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<VertexPattern>, BoxError> {
     let mut patterns = Vec::new();
     let vertex_pattern_regex =
         Regex::new(r#"(?P<alias>\w+):(?P<table>\w+)(?:\[WHERE\s+(?P<filter>[^\]]+)\])?"#)?;
@@ -109,7 +109,7 @@ pub(crate) fn parse_vertex_patterns(
 
 pub(crate) fn parse_actions(
     action_strs: &[String],
-) -> Result<Vec<ActionPattern>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<ActionPattern>, BoxError> {
     let mut actions = Vec::new();
     let action_regex = Regex::new(
         r#"(?x)
@@ -135,19 +135,20 @@ pub(crate) fn parse_actions(
 
 pub(crate) fn parse_outputs(
     output_strs: &[String],
-) -> Result<Vec<OutputMapping>, Box<dyn Error + Send + Sync>> {
-    if output_strs.len() > 1 {
-        return Err(Box::new(PatternMatcherError::ParseError(
-            "Only one output line is allowed".to_string(),
-        )));
-    }
-    if output_strs.is_empty() {
-        return Err(Box::new(PatternMatcherError::ParseError(
-            "At least one output line is required".to_string(),
-        )));
-    }
-
-    let output_str = &output_strs[0];
+) -> Result<Vec<OutputMapping>, BoxError> {
+    let output_str = match output_strs {
+        [s] => s,
+        [] => {
+            return Err(Box::new(PatternMatcherError::ParseError(
+                "At least one output line is required".to_string(),
+            )));
+        }
+        _ => {
+            return Err(Box::new(PatternMatcherError::ParseError(
+                "Only one output line is allowed".to_string(),
+            )));
+        }
+    };
     let output_regex =
         Regex::new(r#"(?P<alias>\w+)(?:\.(?P<field>\w+))?(?:\s+as\s+(?P<rename>\w+))?"#)?;
 

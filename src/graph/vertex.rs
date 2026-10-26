@@ -13,40 +13,40 @@ static VERTICES_PATH: LazyLock<OwnedTargetPath> = LazyLock::new(|| {
 });
 
 fn create_vertex(path: &expression::Query, ctx: &mut Context) -> Resolved {
-    debug!("[VRL] create_vertex: \n\tpath: {:?}", path);
+    debug!("[VRL] create_vertex: \n\tpath: {path:?}");
     let lookup_buf = path.path();
-    debug!("[VRL] create_vertex lookup_buf: {:?}", lookup_buf);
+    debug!("[VRL] create_vertex lookup_buf: {lookup_buf:?}");
 
-    if let Target::External(prefix) = path.target() {
-        let vertex = ctx
-            .target()
-            .target_get(&OwnedTargetPath::root(*prefix))
-            .expect("must never fail")
-            .expect("always a value")
-            .get(lookup_buf)
-            .ok_or_else(|| ValueError::Expected {
-                got: Kind::null(),
-                expected: Kind::object(Collection::any()),
-            })?
-            .clone();
-        if let Value::Object(map) = vertex {
-            let id = map
-                .get("id")
-                .ok_or("vertex does not have an id")?
-                .clone();
-            let content = remove_sub_objects(map);
-
-            let vertex = Value::Object(BTreeMap::from([
-                (KeyString::from("id"), id),
-                (KeyString::from("content"), Value::Object(content)),
-            ]));
-
-            append_to_array(ctx.target_mut(), &VERTICES_PATH, vec![vertex])?;
-            return Ok(Value::Null);
-        }
+    let Target::External(prefix) = path.target() else {
+        return Err("only an existing path is expected".into());
+    };
+    let vertex = ctx
+        .target()
+        .target_get(&OwnedTargetPath::root(*prefix))
+        .expect("must never fail")
+        .expect("always a value")
+        .get(lookup_buf)
+        .ok_or_else(|| ValueError::Expected {
+            got: Kind::null(),
+            expected: Kind::object(Collection::any()),
+        })?
+        .clone();
+    let Value::Object(map) = vertex else {
         return Err("vertex must be an object".into());
-    }
-    Err("only an existing path is expected".into())
+    };
+    let id = map
+        .get("id")
+        .ok_or("vertex does not have an id")?
+        .clone();
+    let content = remove_sub_objects(map);
+
+    let vertex = Value::Object(BTreeMap::from([
+        (KeyString::from("id"), id),
+        (KeyString::from("content"), Value::Object(content)),
+    ]));
+
+    append_to_array(ctx.target_mut(), &VERTICES_PATH, vec![vertex])?;
+    Ok(Value::Null)
 }
 
 #[derive(Clone, Copy, Debug)]

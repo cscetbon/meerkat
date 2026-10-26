@@ -1,6 +1,6 @@
 use super::compiler::PatternCompiler;
 use std::collections::HashMap;
-use std::error::Error;
+use crate::utils::BoxError;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::{RecordId, ToSql};
@@ -47,7 +47,7 @@ impl PatternCompiler {
         db: &Surreal<Any>,
         coalescer: Option<&Coalescer>,
         key: &str,
-    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, BoxError> {
         let key_literal = serde_json::to_string(key)?;
         let stmt = format!(
             "UPSERT _reported:['p_{}', {key_literal}] SET reported = true RETURN BEFORE",
@@ -64,32 +64,31 @@ impl PatternCompiler {
                 .unwrap_or(serde_json::Value::Null)
         };
 
-        let already_reported = before
-            .get("reported")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        Ok(!already_reported)
+        Ok(before["reported"] != true)
     }
 
-    /// Read-only check for `key`, without claiming it.
+    /// Read-only check for `key`, without claiming it. When `coalescer` is
+    /// supplied, the lookup is folded into the coalescer's shared batches
+    /// instead of costing its own round trip.
     pub(crate) async fn is_reported(
         &self,
         db: &Surreal<Any>,
+        coalescer: Option<&Coalescer>,
         key: &str,
-    ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    ) -> Result<bool, BoxError> {
         let key_literal = serde_json::to_string(key)?;
-        crate::metrics::record_query();
-        let reported: Option<serde_json::Value> = db
-            .query(format!(
-                "SELECT reported FROM ONLY _reported:['p_{}', {key_literal}]",
-                self.pattern_hash
-            ))
-            .await?
-            .take(0)
-            .unwrap_or(None);
-        Ok(reported
-            .and_then(|v| v.get("reported").and_then(|r| r.as_bool()))
-            .unwrap_or(false))
+        let stmt = format!(
+            "SELECT reported FROM ONLY _reported:['p_{}', {key_literal}]",
+            self.pattern_hash
+        );
+
+        let reported = if let Some(c) = coalescer {
+            Some(c.query(vec![stmt], 0, Take::Single).await).filter(|v| !v.is_null())
+        } else {
+            crate::metrics::record_query();
+            db.query(&stmt).await?.take(0).unwrap_or(None)
+        };
+        Ok(reported.is_some_and(|v| v["reported"] == true))
     }
 
     /// Same as [`Self::match_key`], from a `RecordId`-typed alias map.
@@ -110,7 +109,7 @@ impl PatternCompiler {
         db: &Surreal<Any>,
         coalescer: Option<&Coalescer>,
         alias_values: &HashMap<String, RecordId>,
-    ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+    ) -> Result<serde_json::Value, BoxError> {
         // Record IDs are rendered into the statement rather than bound. Bound
         // names like $alias_s are per-call, so they would collide when several
         // matches share a coalesced batch; inlining is also what the rest of
@@ -166,7 +165,7 @@ impl PatternCompiler {
         db: &Surreal<Any>,
         coalescer: Option<&Coalescer>,
         alias_values: &HashMap<String, RecordId>,
-    ) -> Result<Option<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<serde_json::Value>, BoxError> {
         let key = self.match_key_from_ids(alias_values);
         if !self.mark_reported(db, coalescer, &key).await? {
             return Ok(None);

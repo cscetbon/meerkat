@@ -16,9 +16,9 @@ pub struct Cli {
     pub db_ns: String,
     #[arg(long, default_value = "mydb")]
     pub db_name: String,
-    #[arg(long, default_value = None)]
+    #[arg(long)]
     pub db_user: Option<String>,
-    #[arg(long, default_value = None)]
+    #[arg(long)]
     pub db_password: Option<String>,
 }
 

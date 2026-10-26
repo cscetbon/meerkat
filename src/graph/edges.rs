@@ -26,13 +26,13 @@ struct RelateEdge {
 impl RelateEdge {
     fn parse(edge: &str) -> Result<Self, String> {
         let parts: Vec<&str> = RE_PARTS_REGEX.find_iter(edge).map(|m| m.as_str()).collect();
-        if parts.len() != 3 {
+        let [left, action, right] = parts[..] else {
             return Err(format!("Invalid edge format: {edge}"));
-        }
+        };
         Ok(RelateEdge {
-            left: parts[0].to_string(),
-            action: parts[1].to_string(),
-            right: parts[2].to_string(),
+            left: left.to_string(),
+            action: action.to_string(),
+            right: right.to_string(),
             direction: if edge.contains("<-") { "<-" } else { "->" },
         })
     }
@@ -42,7 +42,7 @@ impl RelateEdge {
 /// component `RelateEdge`s once. Used at compile time when the spec is a literal, so the
 /// regex-based split/parse doesn't re-run for every ingested row.
 fn parse_edge_spec(spec: &str) -> Result<Vec<RelateEdge>, String> {
-    get_relations(spec.to_string())?
+    get_relations(spec)?
         .iter()
         .map(|edge| RelateEdge::parse(edge))
         .collect()
@@ -59,17 +59,16 @@ fn get_action_content(
     left_id: &Value,
     right_id: &Value,
 ) -> Result<BTreeMap<KeyString, Value>, String> {
-    if !action.starts_with('@') {
+    let Some(name) = action.strip_prefix('@') else {
         return Ok(BTreeMap::from([(
             KeyString::from("id"),
             Value::Object(BTreeMap::from([(
-                KeyString::from(action.to_string()),
+                KeyString::from(action),
                 Value::Array(vec![left_id.clone(), right_id.clone()]),
             )])),
         )]));
-    }
+    };
 
-    let name = &action[1..]; // strip leading @
     let action_value: &Value = if name.is_empty() {
         root
     } else {
@@ -267,7 +266,7 @@ mod tests {
     #[test]
     fn test_get_edges() {
         assert_eq!(
-            get_relations("@movie<-@acted_in<-@person->played->@<-has_role<-@movie".to_string()),
+            get_relations("@movie<-@acted_in<-@person->played->@<-has_role<-@movie"),
             Ok(vec![
                 "@movie<-@acted_in<-@person".to_string(),
                 "@person->played->@".to_string(),
@@ -276,19 +275,19 @@ mod tests {
         );
 
         assert_eq!(
-            get_relations("@a<-@b<-@c<-@d<-@e".to_string()),
+            get_relations("@a<-@b<-@c<-@d<-@e"),
             Ok(vec!["@a<-@b<-@c".to_string(), "@c<-@d<-@e".to_string()])
         );
 
         for input in &["@a->@b", "@a->@b->@c<-@d"] {
             assert_eq!(
-                get_relations(input.to_string()),
+                get_relations(input),
                 Err(format!("Invalid number of elements in the input string {input}"))
             );
         }
 
         assert_eq!(
-            get_relations("@a->@b<-@c<-@d->@e".to_string()),
+            get_relations("@a->@b<-@c<-@d->@e"),
             Err("Mixed direction of edges in the input string @a->@b<-@c<-@d->@e".to_string())
         );
     }

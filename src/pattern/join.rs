@@ -1,7 +1,7 @@
 use super::compiler::PatternCompiler;
 use super::matching::types::Direction;
 use std::collections::HashMap;
-use std::error::Error;
+use crate::utils::BoxError;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::types::{RecordId, SurrealValue};
@@ -14,7 +14,7 @@ impl PatternCompiler {
         &self,
         db: &Surreal<Any>,
         before: Option<i64>,
-    ) -> Result<Vec<Vec<(RecordId, RecordId)>>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<Vec<(RecordId, RecordId)>>, BoxError> {
         #[derive(SurrealValue)]
         struct EdgeRow {
             #[surreal(rename = "in")]
@@ -42,7 +42,7 @@ impl PatternCompiler {
                     .query(format!("SELECT in, out FROM {targets}{where_clause}"))
                     .await?
                     .take(0)?;
-                Ok::<_, Box<dyn Error + Send + Sync>>(
+                Ok::<_, BoxError>(
                     rows.into_iter()
                         .map(|r| match ep.direction {
                             Direction::Right => (r.src, r.out),
@@ -57,7 +57,10 @@ impl PatternCompiler {
     }
 
     /// Build HashMap indexes keyed by v1 for O(1) join lookups.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "RecordId's interior mutability never affects its hash/eq"
+    )]
     fn build_edge_indexes(
         edge_rows: &[Vec<(RecordId, RecordId)>],
     ) -> Vec<HashMap<RecordId, Vec<RecordId>>> {
@@ -112,21 +115,19 @@ impl PatternCompiler {
         let ep = &self.edge_patterns[from];
         let v1_alias = ep.v1_alias_info.alias.as_deref();
         let v2_alias = ep.v2_alias_info.alias.as_deref();
+        // An endpoint is compatible unless its alias is already bound to something else.
+        let compatible =
+            |alias: Option<&str>, v| alias.is_none_or(|a| aliases.get(a).is_none_or(|k| k == v));
 
         if let Some(known_v1) = v1_alias.and_then(|a| aliases.get(a)) {
-            if let Some(v2s) = v1_indexes[from].get(known_v1) {
-                for v2 in v2s {
-                    let v2_ok = v2_alias
-                        .map(|a| aliases.get(a).is_none_or(|k| k == v2))
-                        .unwrap_or(true);
-                    if v2_ok {
-                        let mut ext = aliases.clone();
-                        if let Some(a) = v2_alias {
-                            ext.entry(a.to_string()).or_insert_with(|| v2.clone());
-                        }
-                        if let Some(r) = self.find_match(edge_rows, v1_indexes, &ext, from + 1) {
-                            return Some(r);
-                        }
+            for v2 in v1_indexes[from].get(known_v1).into_iter().flatten() {
+                if compatible(v2_alias, v2) {
+                    let mut ext = aliases.clone();
+                    if let Some(a) = v2_alias {
+                        ext.entry(a.to_string()).or_insert_with(|| v2.clone());
+                    }
+                    if let Some(r) = self.find_match(edge_rows, v1_indexes, &ext, from + 1) {
+                        return Some(r);
                     }
                 }
             }
@@ -134,13 +135,7 @@ impl PatternCompiler {
         }
 
         for (v1, v2) in &edge_rows[from] {
-            let v1_ok = v1_alias
-                .map(|a| aliases.get(a).is_none_or(|k| k == v1))
-                .unwrap_or(true);
-            let v2_ok = v2_alias
-                .map(|a| aliases.get(a).is_none_or(|k| k == v2))
-                .unwrap_or(true);
-            if v1_ok && v2_ok {
+            if compatible(v1_alias, v1) && compatible(v2_alias, v2) {
                 let mut ext = aliases.clone();
                 if let Some(a) = v1_alias {
                     ext.entry(a.to_string()).or_insert_with(|| v1.clone());

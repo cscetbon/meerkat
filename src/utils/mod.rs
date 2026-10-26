@@ -2,6 +2,10 @@ use regex::Regex;
 use std::sync::LazyLock;
 use surrealdb::types::{Array, RecordId, RecordIdKey, Value};
 
+/// The error type of every fallible function in the matching call chain.
+/// `Send + Sync` so their futures can be spawned and run concurrently.
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Shared exponential-backoff strategy: `base_ms` starting delay, capped at
 /// `max_delay`, jittered, for up to `attempts` tries. Used by `writer::flush`
 /// and `coalesce::flush`, whose retry *loops* differ enough (a permanent-error
@@ -30,11 +34,13 @@ pub fn parse_record_id(s: &str) -> RecordId {
 
 static RE_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"->|<-").unwrap());
 
-pub fn get_relations(input: String) -> Result<Vec<String>, String> {
+/// Split a chained edge spec (`a->e->b->f->c`) into its individual
+/// relations (`a->e->b`, `b->f->c`), rejecting mixed directions.
+pub fn get_relations(input: &str) -> Result<Vec<String>, String> {
     let mut parts = Vec::new();
     let mut last_end = 0;
 
-    for mat in RE_SPLIT.find_iter(&input) {
+    for mat in RE_SPLIT.find_iter(input) {
         if last_end != mat.start() {
             parts.push(&input[last_end..mat.start()]);
         }
@@ -51,29 +57,15 @@ pub fn get_relations(input: String) -> Result<Vec<String>, String> {
             "Invalid number of elements in the input string {input}"
         ));
     }
-    for i in (1..parts.len()).step_by(4) {
-        if parts[i] != parts[i + 2] {
-            return Err(format!(
-                "Mixed direction of edges in the input string {input}"
-            ));
-        }
-    }
-    let mut relations = Vec::new();
-    let mut i = 0;
-
-    while i + 4 < parts.len() {
-        relations.push(format!(
-            "{}{}{}{}{}",
-            parts[i],
-            parts[i + 1],
-            parts[i + 2],
-            parts[i + 3],
-            parts[i + 4]
+    // Consecutive relations share their boundary vertex: `[v, dir, e, dir, v]`
+    // windows starting every 4th part.
+    let relations = parts.array_windows::<5>().step_by(4);
+    if relations.clone().any(|[_, d1, _, d2, _]| d1 != d2) {
+        return Err(format!(
+            "Mixed direction of edges in the input string {input}"
         ));
-        i += 4;
     }
-
-    Ok(relations)
+    Ok(relations.map(|w| w.concat()).collect())
 }
 
 fn json_to_value(v: &serde_json::Value) -> Value {
@@ -121,7 +113,7 @@ pub fn row_id_string(row: &serde_json::Value) -> Option<String> {
 /// True when a query result is absent or holds SurrealDB NULL/NONE —
 /// the standard "did the filtered RETURN keep this row?" check.
 pub fn is_absent_or_null(v: &Option<serde_json::Value>) -> bool {
-    v.is_none() || v.as_ref().is_some_and(|v| v.is_null())
+    v.as_ref().is_none_or(serde_json::Value::is_null)
 }
 
 pub fn get_node_id(node: &serde_json::Value, field: &str) -> RecordId {

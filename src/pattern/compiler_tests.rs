@@ -2664,7 +2664,7 @@ async fn test_query_results_before_watermark_selects_only_preexisting() {
     assert_eq!(all.len(), 2, "both matches exist overall");
 
     let preexisting = compiler
-        .query_results_before(&db, Some(run_start), false)
+        .query_results_before(&db, Some(run_start), false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -3221,7 +3221,7 @@ async fn test_action_reverse_arrow_no_duplicate_final_report() {
     // The final report must recognize it as already reported, not re-report
     // it a second time under a mismatched key.
     let final_report = compiler
-        .query_results_before(&db, None, true)
+        .query_results_before(&db, None, true, None)
         .await
         .unwrap();
     assert_eq!(

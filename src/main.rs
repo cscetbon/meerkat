@@ -1,8 +1,6 @@
 use crate::prelude::*;
-#[macro_use]
-extern crate pest_derive;
+use crate::utils::BoxError;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use itertools::Itertools;
 use pattern::compiler::{PatternCompiler, TriggerContext};
 use std::collections::HashMap;
 use std::io::Write;
@@ -66,7 +64,7 @@ async fn scrape_source_data(
     let mut row_index: u64 = 0;
     while let Some(record) = records.next().await {
         let record = record.expect("Unable to read record");
-        let byte_offset = record.position().map(|p| p.byte()).unwrap_or(0);
+        let byte_offset = record.position().map_or(0, |p| p.byte());
 
         let mut json_map: serde_json::Map<String, serde_json::Value> = headers
             .iter()
@@ -132,8 +130,8 @@ fn synthetic_timestamp(content: &serde_json::Value) -> chrono::DateTime<chrono::
         let mut cache = SOURCE_HASH_CACHE.lock().unwrap();
         *cache.entry(source.to_string()).or_insert_with(|| {
             // FNV-1a 64-bit hash for a per-file time offset
-            source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                (h ^ b as u64).wrapping_mul(0x100000001b3)
+            source.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
             })
         })
     };
@@ -163,11 +161,8 @@ pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
     };
     // Computed lazily: the common case (an existing valid timestamp) never
     // needs the synthetic fallback (and its hash-cache lookup) at all.
-    let timestamp = match parsed {
-        Some(ts) => ts,
-        None => synthetic_timestamp(content),
-    };
-    if let serde_json::Value::Object(ref mut map) = *content {
+    let timestamp = parsed.unwrap_or_else(|| synthetic_timestamp(content));
+    if let Some(map) = content.as_object_mut() {
         map.insert("timestamp".to_string(), timestamp.to_rfc3339().into());
         // `_meerkat_meta` (including the full source path) is only needed to
         // derive the synthetic timestamp above — never persist it to the DB.
@@ -176,17 +171,13 @@ pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
 }
 
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
-    let p = variables
-        .get(path)
-        .cloned()
-        .unwrap_or_else(|| path.to_string());
-    match p.strip_prefix('~') {
-        Some(rest) => {
-            let suffix = rest.to_string();
-            dirs::home_dir().map_or(p, |h| format!("{}{suffix}", h.display()))
-        }
-        None => p,
+    let p = variables.get(path).map_or(path, String::as_str);
+    if let Some(rest) = p.strip_prefix('~')
+        && let Some(home) = dirs::home_dir()
+    {
+        return format!("{}{rest}", home.display());
     }
+    p.to_string()
 }
 
 /// Whether to prefix printed match lines with a wall-clock timestamp, based
@@ -221,7 +212,7 @@ pub(crate) const CHECKS_IN_FLIGHT: usize = 1024;
 /// its own check completes. Returns the count printed, in completion order.
 async fn run_checks<F>(checks: Vec<F>, mp: &MultiProgress) -> usize
 where
-    F: std::future::Future<Output = Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>>,
+    F: Future<Output = Result<Vec<serde_json::Value>, BoxError>>,
 {
     // `buffer_unordered` is futures' StreamExt; at module scope its `next`
     // collides with tokio_stream's, so the call below disambiguates.
@@ -249,15 +240,13 @@ async fn drain_and_match(
     coalescer: &coalesce::Coalescer,
     mp: &MultiProgress,
 ) -> usize {
-    use futures::FutureExt;
-    use futures::future::BoxFuture;
-
-    type Check<'a> =
-        BoxFuture<'a, Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>>>;
+    // Either, not a boxed trait object: the two check futures differ in type
+    // but share an output, so this unifies them without a heap allocation each.
+    use futures::future::Either;
 
     let edge_entries: Vec<_> = touched_edges.lock().unwrap().drain().collect();
     let vertex_entries: Vec<_> = touched_vertices.lock().unwrap().drain().collect();
-    let mut checks: Vec<Check<'_>> =
+    let mut checks =
         Vec::with_capacity((edge_entries.len() + vertex_entries.len()) * compilers.len());
 
     for ((table, in_id, out_id), before_state) in &edge_entries {
@@ -265,19 +254,25 @@ async fn drain_and_match(
             before_state: before_state.clone(),
         };
         for c in compilers {
-            checks.push(
-                c.check_edge_with(db, Some(coalescer), table, in_id, out_id, trigger.clone())
-                    .boxed(),
-            );
+            checks.push(Either::Left(c.check_edge_with(
+                db,
+                Some(coalescer),
+                table,
+                in_id,
+                out_id,
+                trigger.clone(),
+            )));
         }
     }
 
     for (vertex_id, before_state) in &vertex_entries {
         for c in compilers {
-            checks.push(
-                c.check_vertex_with(db, Some(coalescer), vertex_id, before_state.clone())
-                    .boxed(),
-            );
+            checks.push(Either::Right(c.check_vertex_with(
+                db,
+                Some(coalescer),
+                vertex_id,
+                before_state.clone(),
+            )));
         }
     }
 
@@ -355,11 +350,39 @@ fn parse_config(path: &str) -> Config {
     serde_yaml::from_str(&no_comments).expect("Unable to parse config file")
 }
 
-/// Run the full pipeline: compile patterns, ingest CSV data, catch up, return results.
-async fn run_pipeline(
+/// Run the full pipeline: compile patterns, ingest CSV data, catch up, stream
+/// matches. Production entry point — does not enumerate/return the full
+/// historical result set (see `run_pipeline_inner`'s `collect` parameter);
+/// only the live-streamed + watermark-deduped final report matters here, and
+/// `main()` never reads a return value.
+async fn run_pipeline(config: &Config, variables: &HashMap<String, String>, db: &Surreal<Any>) {
+    run_pipeline_inner(config, variables, db, false).await;
+}
+
+/// Same as `run_pipeline`, but also builds and returns the full historical
+/// result set (`query_results`) for every compiler — used only by tests that
+/// assert on the returned matches. Production code never needs this
+/// enumeration (see Task 7, `OPTIMIZATION_PLAN.md`), so it is split out
+/// rather than always computed.
+#[cfg(test)]
+async fn run_pipeline_collecting(
     config: &Config,
     variables: &HashMap<String, String>,
     db: &Surreal<Any>,
+) -> Vec<serde_json::Value> {
+    run_pipeline_inner(config, variables, db, true).await
+}
+
+/// Shared implementation behind `run_pipeline`/`run_pipeline_collecting`.
+/// When `collect` is false, skips the final `query_results` enumeration
+/// (`historical_ms` in the optimization plan's profiling — 163ms/100k-row
+/// `Vec` at 400k rows, entirely discarded by `main()`) and returns an empty
+/// `Vec`.
+async fn run_pipeline_inner(
+    config: &Config,
+    variables: &HashMap<String, String>,
+    db: &Surreal<Any>,
+    collect: bool,
 ) -> Vec<serde_json::Value> {
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
@@ -418,17 +441,17 @@ async fn run_pipeline(
     let touched_vertices: TouchedVertexMap = Arc::new(Mutex::new(HashMap::new()));
 
     let mut handles = Vec::new();
-    for (path, group) in &config
+    // Consecutive sources reading the same file share one CSV reader.
+    for sources in config
         .sources
-        .iter()
-        .chunk_by(|s| resolve_path(&s.path, variables))
+        .chunk_by(|a, b| resolve_path(&a.path, variables) == resolve_path(&b.path, variables))
     {
+        let path = resolve_path(&sources[0].path, variables);
         // Skip sources whose path still contains an unresolved variable
         if path.contains('$') {
             eprintln!("Skipping source with unresolved variable path: {path}");
             continue;
         }
-        let sources: Vec<_> = group.collect();
         let counter = Arc::new(AtomicUsize::new(sources.len()));
         let notify = Arc::new(Notify::new());
         let (tx, rx) = async_broadcast::broadcast(100);
@@ -446,7 +469,7 @@ async fn run_pipeline(
         }));
 
         for source in sources {
-            let rx = rx.clone();
+            let mut rx = rx.clone();
             let notify_l = notify.clone();
             let counter = counter.clone();
             let source_code = source.format.load.clone();
@@ -456,19 +479,15 @@ async fn run_pipeline(
             let touched_vertices = touched_vertices.clone();
 
             handles.push(tokio::spawn(async move {
-                let mut program =
-                    match ingest::CompiledProgram::new(&source_code, filter.as_deref()) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            error!("failed to compile source code, exiting...");
-                            std::process::exit(1);
-                        }
-                    };
+                let Ok(mut program) = ingest::CompiledProgram::new(&source_code, filter.as_deref())
+                else {
+                    error!("failed to compile source code, exiting...");
+                    std::process::exit(1);
+                };
                 if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
                     notify_l.notify_one();
                 }
 
-                let mut rx = rx;
                 let mut batcher = writer::Batcher::new(
                     db.clone(),
                     touched_edges.clone(),
@@ -534,7 +553,9 @@ async fn run_pipeline(
     // adds only what existed before it started and isn't already reported.
     let mut any_printed = printed.load(Ordering::Relaxed) > 0;
     let final_reports = futures::future::join_all(
-        compilers.iter().map(|c| c.query_results_before(&db, Some(run_start), true)),
+        compilers
+            .iter()
+            .map(|c| c.query_results_before(&db, Some(run_start), true, Some(&run.coalescer))),
     )
     .await;
     for rows in final_reports {
@@ -547,7 +568,13 @@ async fn run_pipeline(
         print_match(&m, "No matches found.");
     }
 
-    // The return value is the full result set, historical rows included.
+    // The return value is the full result set, historical rows included —
+    // but only bother computing it when a caller (tests) will read it; the
+    // production path (`run_pipeline`) discards this, so skip the O(N)
+    // enumeration entirely there.
+    if !collect {
+        return Vec::new();
+    }
     let historical = futures::future::join_all(compilers.iter().map(|c| c.query_results(&db))).await;
     let mut results = Vec::new();
     for rows in historical {
@@ -671,7 +698,7 @@ patterns:
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
 
         let _ = std::fs::remove_file(&csv_path);
 
@@ -765,7 +792,7 @@ patterns:
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
         let _ = std::fs::remove_file(&csv_path);
 
         // Only Thermostat-A (is_primary=true) should match
@@ -851,7 +878,7 @@ patterns:
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
         let _ = std::fs::remove_file(&csv_path);
 
         // Only Thermostat-A's critical alert on Server Room should match
@@ -937,7 +964,7 @@ patterns:
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
         let _ = std::fs::remove_file(&csv_path);
 
         // Only Thermostat-A (is_primary) should match via bare-edge + vertex-only syntax
@@ -988,7 +1015,7 @@ patterns:
         let variables = HashMap::from([("$data".to_string(), csv_path.clone())]);
         let db = test_db().await;
 
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
         let _ = std::fs::remove_file(&csv_path);
 
         // Server Room and Lab are restricted; Lobby is not
@@ -1044,7 +1071,7 @@ patterns:
 
         metrics::reset();
         let start = std::time::Instant::now();
-        let results = run_pipeline(&config, &variables, &db).await;
+        let results = run_pipeline_collecting(&config, &variables, &db).await;
         let wall_ms = start.elapsed().as_millis();
         let round_trips = metrics::query_count();
         let writes = metrics::write_count();
@@ -1066,12 +1093,10 @@ wall_ms={wall_ms} rows={rows} matches={}",
     /// that complete the pattern, so match count scales linearly with `rows`.
     fn synthetic_csv(rows: usize) -> String {
         let mut s = String::from("Entity,Role,sensorId,zoneId,name\n");
-        let groups = rows / 4;
-        for i in 0..groups {
-            s.push_str(&format!("Sensor,,{i},,Sensor-{i}\n"));
-            s.push_str(&format!("Zone,,,{i},Zone-{i}\n"));
-            s.push_str(&format!("Link,Monitors,{i},{i},\n"));
-            s.push_str(&format!("Link,Alerts,{i},{i},\n"));
+        for i in 0..rows / 4 {
+            s += &format!(
+                "Sensor,,{i},,Sensor-{i}\nZone,,,{i},Zone-{i}\nLink,Monitors,{i},{i},\nLink,Alerts,{i},{i},\n"
+            );
         }
         s
     }
@@ -1188,7 +1213,7 @@ Link,Monitors,4,300,",
 
         // ── Run 1: initial load ──
         let vars1 = HashMap::from([("$data".to_string(), csv_run1.clone())]);
-        let results1 = run_pipeline(&config, &vars1, &db).await;
+        let results1 = run_pipeline_collecting(&config, &vars1, &db).await;
         let _ = std::fs::remove_file(&csv_run1);
 
         assert_eq!(
@@ -1204,7 +1229,7 @@ Link,Monitors,4,300,",
 
         // ── Run 2: partial overlap + new data ──
         let vars2 = HashMap::from([("$data".to_string(), csv_run2.clone())]);
-        let results2 = run_pipeline(&config, &vars2, &db).await;
+        let results2 = run_pipeline_collecting(&config, &vars2, &db).await;
         let _ = std::fs::remove_file(&csv_run2);
 
         let count = count_results(&db, "full_coverage").await;
@@ -1260,13 +1285,13 @@ Link,Alerts,2,200,",
         let vars = HashMap::from([("$data".to_string(), csv.clone())]);
 
         // ── Run 1: initial load ──
-        let results1 = run_pipeline(&config, &vars, &db).await;
+        let results1 = run_pipeline_collecting(&config, &vars, &db).await;
 
         let count_after_run1 = count_results(&db, "full_coverage").await;
         assert_eq!(count_after_run1, 2, "Run 1: 2 matches expected");
 
         // ── Run 2: exact same CSV ──
-        let results2 = run_pipeline(&config, &vars, &db).await;
+        let results2 = run_pipeline_collecting(&config, &vars, &db).await;
         let _ = std::fs::remove_file(&csv);
 
         let count_after_run2 = count_results(&db, "full_coverage").await;
@@ -1280,4 +1305,5 @@ Link,Alerts,2,200,",
             "query_results should return the same rows on re-ingestion"
         );
     }
+
 }

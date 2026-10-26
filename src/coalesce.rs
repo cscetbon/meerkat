@@ -72,16 +72,12 @@ impl Coalescer {
             // once that many are already outstanding.
             let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_FLUSHES));
             loop {
-                // Block until there is at least one job...
-                let Some(first) = rx.recv().await else { break };
-                let mut batch = vec![first];
-                // ...then take everything else already queued. Concurrent
-                // callers parked on their oneshot have already enqueued by now.
-                while batch.len() < MAX_BATCH {
-                    match rx.try_recv() {
-                        Ok(j) => batch.push(j),
-                        Err(_) => break,
-                    }
+                // Block until there is at least one job, then take everything
+                // else already queued. Concurrent callers parked on their
+                // oneshot have already enqueued by now. 0 = channel closed.
+                let mut batch = Vec::with_capacity(MAX_BATCH);
+                if rx.recv_many(&mut batch, MAX_BATCH).await == 0 {
+                    break;
                 }
                 // Dispatch this batch without waiting for its round trip, so
                 // the next batch can be assembled/dispatched concurrently.
@@ -177,7 +173,7 @@ async fn flush(db: &Surreal<Any>, mut batch: Vec<Job>, fail_attempts: &std::sync
         let (sql, offsets) = assemble(&batch);
 
         let inject = fail_attempts
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
 
         crate::metrics::record_query();

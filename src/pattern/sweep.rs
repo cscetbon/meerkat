@@ -1,7 +1,7 @@
 use super::compiler::{PatternCompiler, TriggerContext};
-use crate::utils::{parse_record_id, row_id_string};
+use crate::coalesce::Coalescer;
+use crate::utils::{BoxError, parse_record_id, row_id_string};
 use std::collections::HashMap;
-use std::error::Error;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tracing::debug;
@@ -11,15 +11,24 @@ use tracing::debug;
 /// it, a full historical sweep (first run against a pre-populated DB, or a
 /// pattern seen for the first time) would open one future per swept row,
 /// tens of thousands in the worst case.
-async fn run_bounded<F, T>(futs: Vec<F>) -> Vec<T>
-where
-    F: std::future::Future<Output = T>,
-{
+async fn run_bounded<T>(futs: Vec<impl Future<Output = T>>) -> Vec<T> {
     use futures::stream::StreamExt as _;
     futures::stream::iter(futs)
         .buffer_unordered(crate::CHECKS_IN_FLIGHT)
         .collect()
         .await
+}
+
+/// [`run_bounded`] for per-row report checks: keeps the `Some` rows, and
+/// fails on the first error.
+async fn collect_reported(
+    futs: Vec<impl Future<Output = Result<Option<serde_json::Value>, BoxError>>>,
+) -> Result<Vec<serde_json::Value>, BoxError> {
+    run_bounded(futs)
+        .await
+        .into_iter()
+        .filter_map(Result::transpose)
+        .collect()
 }
 
 impl PatternCompiler {
@@ -33,15 +42,12 @@ impl PatternCompiler {
     /// Render `predicate` as a standalone `WHERE` clause (leading space,
     /// keyword included), or an empty string when there's no predicate.
     pub(crate) fn where_clause(predicate: Option<&str>) -> String {
-        match predicate {
-            Some(p) => format!(" WHERE {p}"),
-            None => String::new(),
-        }
+        predicate.map(|p| format!(" WHERE {p}")).unwrap_or_default()
     }
 
     /// Load the per-pattern checkpoint from the database.
     /// Returns `None` on first run, for a new pattern, or if the table doesn't exist yet.
-    async fn load_checkpoint(&self, db: &Surreal<Any>) -> Result<Option<i64>, Box<dyn Error + Send + Sync>> {
+    async fn load_checkpoint(&self, db: &Surreal<Any>) -> Result<Option<i64>, BoxError> {
         let key = format!("_checkpoint:p_{}", self.pattern_hash);
         let query = format!("SELECT ts FROM ONLY {key}");
         crate::metrics::record_query();
@@ -56,7 +62,7 @@ impl PatternCompiler {
 
     /// Save the per-pattern checkpoint to the database.
     /// Creates the `_checkpoint` table implicitly via UPSERT.
-    async fn save_checkpoint(&self, db: &Surreal<Any>, ts: i64) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn save_checkpoint(&self, db: &Surreal<Any>, ts: i64) -> Result<(), BoxError> {
         let key = format!("_checkpoint:p_{}", self.pattern_hash);
         // Ensure the table exists, then upsert the checkpoint record
         crate::metrics::record_query();
@@ -69,7 +75,7 @@ impl PatternCompiler {
 
     /// Advance the checkpoint to "now" so that a subsequent `catch_up` only
     /// scans edges/vertices created after this point.
-    pub async fn advance_checkpoint(&self, db: &Surreal<Any>) -> Result<(), Box<dyn Error + Send + Sync>> {
+    pub async fn advance_checkpoint(&self, db: &Surreal<Any>) -> Result<(), BoxError> {
         crate::metrics::record_query();
         let now_result: Option<serde_json::Value> =
             db.query("RETURN time::nano()").await?.take(0)?;
@@ -82,16 +88,12 @@ impl PatternCompiler {
     /// Returns the vertex filter table/filter pairs for use in vertex sweeps.
     /// Each entry is `(table_name, filter_expression)`.
     fn vertex_filter_entries(&self) -> Vec<(String, String)> {
-        let mut entries = Vec::new();
-        for ep in &self.edge_patterns {
-            if let Some(ref f) = ep.v1_filter {
-                entries.push((ep.v1_table.clone(), f.clone()));
-            }
-            if let Some(ref f) = ep.v2_filter {
-                entries.push((ep.v2_table.clone(), f.clone()));
-            }
-        }
-
+        let mut entries: Vec<_> = self
+            .edge_patterns
+            .iter()
+            .flat_map(|ep| [(&ep.v1_table, &ep.v1_filter), (&ep.v2_table, &ep.v2_filter)])
+            .filter_map(|(table, filter)| Some((table.clone(), filter.clone()?)))
+            .collect();
         entries.sort();
         entries.dedup();
         entries
@@ -106,7 +108,7 @@ impl PatternCompiler {
         table: &str,
         checkpoint: i64,
         filter: Option<&str>,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<serde_json::Value>, BoxError> {
         let query = match filter {
             Some(f) => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint} AND {f}"),
             None => format!("SELECT id FROM {table} WHERE updated_at > {checkpoint}"),
@@ -132,7 +134,7 @@ impl PatternCompiler {
     pub async fn catch_up(
         &self,
         db: &Surreal<Any>,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<serde_json::Value>, BoxError> {
         let checkpoint = self.load_checkpoint(db).await?.unwrap_or(0);
         let mut results = Vec::new();
 
@@ -147,7 +149,7 @@ impl PatternCompiler {
                 let query = format!("SELECT in, out FROM {table} WHERE created_at > {checkpoint}");
                 crate::metrics::record_query();
                 let edges: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
-                Ok::<_, Box<dyn Error + Send + Sync>>((table, edges))
+                Ok::<_, BoxError>((table, edges))
             }
         }))
         .await;
@@ -207,20 +209,32 @@ impl PatternCompiler {
     pub async fn query_results(
         &self,
         db: &Surreal<Any>,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<serde_json::Value>, BoxError> {
         // The complete result set, regardless of what's already been printed.
-        self.query_results_before(db, None, false).await
+        self.query_results_before(db, None, false, None).await
     }
 
     /// As [`query_results`], but when `before` is set returns only matches
     /// that already existed at that watermark. `skip_already_reported`
     /// additionally excludes rows already marked in `_reported`.
+    ///
+    /// `coalescer`, when supplied, is threaded into every per-row check
+    /// (`mark_reported`/`is_reported`/`check_vertex_filters`/
+    /// `apply_action_and_fetch_output`), and the per-row work below is run
+    /// through a bounded `buffer_unordered` (the same shape `run_bounded`
+    /// already gives the checkpoint sweep above) instead of one row at a
+    /// time. Against a fresh `mem://` run there are usually zero pre-existing
+    /// rows to report here, so this costs nothing there — but against a
+    /// persistent DB re-run with a non-trivial match count, this plus the
+    /// coalescer's own batching is what keeps the round-trip count from
+    /// scaling with the match count (see `OPTIMIZATION_PLAN.md` Task 6).
     pub async fn query_results_before(
         &self,
         db: &Surreal<Any>,
         before: Option<i64>,
         skip_already_reported: bool,
-    ) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        coalescer: Option<&Coalescer>,
+    ) -> Result<Vec<serde_json::Value>, BoxError> {
         let ts_filter = Self::watermark_predicate(before);
 
         if !self.actions.is_empty() {
@@ -238,36 +252,40 @@ impl PatternCompiler {
                     .await?
                     .take(0)
                     .unwrap_or_default();
-                for mut row in rows {
-                    if skip_already_reported {
-                        let ids = row
-                            .get("in")
-                            .and_then(|v| v.as_str())
-                            .zip(row.get("out").and_then(|v| v.as_str()));
-                        if let Some((in_id, out_id)) = ids {
-                            // Recovers (from, to) from the stored edge's own
-                            // (in, out) — `relate_endpoints` is self-inverse,
-                            // so this is the exact reverse of how the write
-                            // path derived (in, out) from (from, to).
-                            let (from_id, to_id) = action.relate_endpoints(in_id, out_id);
-                            let aliases = HashMap::from([
-                                (action.from_alias.clone(), parse_record_id(from_id)),
-                                (action.to_alias.clone(), parse_record_id(to_id)),
-                            ]);
-                            let key = self.match_key_from_ids(&aliases);
-                            // Claims the key; defensively reports anything
-                            // live/catch_up missed.
-                            if !self.mark_reported(db, None, &key).await? {
-                                continue;
+                let futs: Vec<_> = rows
+                    .into_iter()
+                    .map(|mut row| async move {
+                        if skip_already_reported {
+                            let ids = row
+                                .get("in")
+                                .and_then(|v| v.as_str())
+                                .zip(row.get("out").and_then(|v| v.as_str()));
+                            if let Some((in_id, out_id)) = ids {
+                                // Recovers (from, to) from the stored edge's own
+                                // (in, out) — `relate_endpoints` is self-inverse,
+                                // so this is the exact reverse of how the write
+                                // path derived (in, out) from (from, to).
+                                let (from_id, to_id) = action.relate_endpoints(in_id, out_id);
+                                let aliases = HashMap::from([
+                                    (action.from_alias.clone(), parse_record_id(from_id)),
+                                    (action.to_alias.clone(), parse_record_id(to_id)),
+                                ]);
+                                let key = self.match_key_from_ids(&aliases);
+                                // Claims the key; defensively reports anything
+                                // live/catch_up missed.
+                                if !self.mark_reported(db, coalescer, &key).await? {
+                                    return Ok(None);
+                                }
                             }
                         }
-                    }
-                    if let Some(obj) = row.as_object_mut() {
-                        obj.remove("in");
-                        obj.remove("out");
-                    }
-                    all.push(row);
-                }
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.remove("in");
+                            obj.remove("out");
+                        }
+                        Ok(Some(row))
+                    })
+                    .collect();
+                all.extend(collect_reported(futs).await?);
             }
             return Ok(all);
         }
@@ -289,33 +307,50 @@ impl PatternCompiler {
                 };
                 crate::metrics::record_query();
                 let rows: Vec<serde_json::Value> = db.query(&query).await?.take(0)?;
-                for row in &rows {
-                    let Some(vertex_id_str) = row_id_string(row) else {
-                        continue;
-                    };
-                    let mut aliases = HashMap::new();
-                    aliases.insert(vp.alias.clone(), parse_record_id(&vertex_id_str));
-                    if skip_already_reported && self.is_reported(db, &self.match_key_from_ids(&aliases)).await? {
-                        continue;
-                    }
-                    results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);
-                }
+                let ids: Vec<String> = rows.iter().filter_map(row_id_string).collect();
+                let futs: Vec<_> = ids
+                    .iter()
+                    .map(|vertex_id_str| async move {
+                        let mut aliases = HashMap::new();
+                        aliases.insert(vp.alias.clone(), parse_record_id(vertex_id_str));
+                        if skip_already_reported
+                            && self
+                                .is_reported(db, coalescer, &self.match_key_from_ids(&aliases))
+                                .await?
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(
+                            self.apply_action_and_fetch_output(db, coalescer, &aliases).await?,
+                        ))
+                    })
+                    .collect();
+                results.extend(collect_reported(futs).await?);
             }
             return Ok(results);
         }
 
         let edge_rows = self.collect_edge_rows(db, before).await?;
-        let mut results = Vec::new();
-        for aliases in self.find_all_matches(&edge_rows) {
-            // Check vertex filters before including in results
-            if !self.check_vertex_filters(db, None, &aliases).await? {
-                continue;
-            }
-            if skip_already_reported && self.is_reported(db, &self.match_key_from_ids(&aliases)).await? {
-                continue;
-            }
-            results.push(self.apply_action_and_fetch_output(db, None, &aliases).await?);
-        }
-        Ok(results)
+        let all_aliases = self.find_all_matches(&edge_rows);
+        let futs: Vec<_> = all_aliases
+            .iter()
+            .map(|aliases| async move {
+                // Check vertex filters before including in results
+                if !self.check_vertex_filters(db, coalescer, aliases).await? {
+                    return Ok(None);
+                }
+                if skip_already_reported
+                    && self
+                        .is_reported(db, coalescer, &self.match_key_from_ids(aliases))
+                        .await?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    self.apply_action_and_fetch_output(db, coalescer, aliases).await?,
+                ))
+            })
+            .collect();
+        collect_reported(futs).await
     }
 }

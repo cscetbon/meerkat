@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use tracing::debug;
 use vrl::{compiler::expression::Expr, prelude::*};
 
-fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> Resolved {
-    debug!("[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}", label, ids);
+fn record_id(label: String, ids: &[expression::Expr], ctx: &mut Context) -> Resolved {
+    debug!("[VRL] record_id: \n\tlabel: {label:?}\n\tids: {ids:?}");
     let mut record_ids_values = vec![];
     for id in ids {
         let val: Value = match id {
@@ -12,20 +12,19 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
                     ctx.target()
                         .target_get(&target_path)
                         .map_err(|err| format!("internal VRL library error: {err}"))?
-                        .ok_or_else(|| format!("no value found at path: {:?}", target_path))?
+                        .ok_or_else(|| format!("no value found at path: {target_path:?}"))?
                         .clone()
                 } else if let Some(ident) = query.variable_ident() {
                     let path = query.path();
                     ctx.state()
                         .variable(ident)
-                        .ok_or_else(|| format!("variable not found: {}", ident))?
+                        .ok_or_else(|| format!("variable not found: {ident}"))?
                         .get(path)
-                        .ok_or_else(|| format!("no value found at path: {}", path))?
+                        .ok_or_else(|| format!("no value found at path: {path}"))?
                         .clone()
                 } else {
                     return Err(format!(
-                        "no valid path or variable identifier found for query: {:?}",
-                        query
+                        "no valid path or variable identifier found for query: {query:?}"
                     )
                     .into());
                 }
@@ -33,17 +32,12 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
             Expr::Variable(variable) => variable
                 .resolve(ctx)
                 .map_err(|e| {
-                    format!(
-                        "error when trying to resolve variable {}: {:?}",
-                        variable.ident(),
-                        e
-                    )
+                    format!("error when trying to resolve variable {}: {e:?}", variable.ident())
                 })?
                 .clone(),
             _ => {
                 return Err(format!(
-                    "no valid path or variable identifier found for id: {:?}",
-                    id
+                    "no valid path or variable identifier found for id: {id:?}"
                 )
                 .into());
             }
@@ -51,14 +45,12 @@ fn record_id(label: String, ids: &Vec<expression::Expr>, ctx: &mut Context) -> R
 
         record_ids_values.push(val);
     }
-    let record_ids_values = match record_ids_values.len() {
-        1 => record_ids_values[0].clone(),
-        _ => Value::Array(record_ids_values),
+    // A single key is the key itself; several form a composite array key.
+    let record_ids_values = match <[Value; 1]>::try_from(record_ids_values) {
+        Ok([single]) => single,
+        Err(many) => Value::Array(many),
     };
-    debug!(
-        "[VRL] record_id: \n\tlabel: {:?}\n\tids: {:?}",
-        label, record_ids_values
-    );
+    debug!("[VRL] record_id: \n\tlabel: {label:?}\n\tids: {record_ids_values:?}");
     Ok(Value::Object(BTreeMap::from([(
         KeyString::from(label),
         record_ids_values,
