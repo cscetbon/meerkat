@@ -170,3 +170,33 @@ async fn a5_define_index_on_filter_field() {
     let rows: Vec<serde_json::Value> = res.take(0).unwrap();
     assert_eq!(rows.len(), 1, "A5: indexed filter returns the same result");
 }
+
+/// A6: "does this record pass a filter" is answered by
+/// `SELECT id FROM <record> WHERE ...` (`record_filter_query` in
+/// `evaluation.rs`), including false for a missing record. The older
+/// `<record>[WHERE ...]` idiom is unusable since SurrealDB 3.3: applied to a
+/// single record it yields NONE whether or not the record passes.
+#[tokio::test]
+async fn a6_record_filter_via_select() {
+    let db = db().await;
+    db.query("UPSERT person:1 MERGE { is_minor: true }; UPSERT person:2 MERGE { is_minor: false }")
+        .await
+        .unwrap();
+
+    let mut res = db
+        .query(
+            "RETURN array::len(SELECT id FROM person:1 WHERE is_minor = true) > 0;\
+             RETURN array::len(SELECT id FROM person:2 WHERE is_minor = true) > 0;\
+             RETURN array::len(SELECT id FROM person:3 WHERE is_minor = true) > 0",
+        )
+        .await
+        .unwrap();
+    let passes: Option<bool> = res.take(0).unwrap();
+    let fails: Option<bool> = res.take(1).unwrap();
+    let missing: Option<bool> = res.take(2).unwrap();
+    assert_eq!(
+        (passes, fails, missing),
+        (Some(true), Some(false), Some(false)),
+        "A6: record filter check"
+    );
+}

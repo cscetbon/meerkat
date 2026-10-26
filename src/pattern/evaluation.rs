@@ -1,7 +1,7 @@
 use super::compiler::{PatternCompiler, TriggerContext};
 use crate::coalesce::{Coalescer, Take};
 use super::matching::types::Direction;
-use crate::utils::{is_absent_or_null, parse_record_id, row_id_string};
+use crate::utils::{parse_record_id, row_id_string};
 use std::collections::HashMap;
 use crate::utils::BoxError;
 use surrealdb::Surreal;
@@ -16,14 +16,10 @@ impl PatternCompiler {
         coalescer: Option<&Coalescer>,
         aliases: &HashMap<String, RecordId>,
     ) -> Result<bool, BoxError> {
-        // Gather every filtered endpoint's query up front. Each is kept as its
-        // own `RETURN <id>[WHERE ...]` statement (not folded into one combined
-        // expression: a failing `[WHERE ...]` filter yields SurrealDB's NONE,
-        // which a `[a, b, ...]` array literal silently drops rather than
-        // keeping as a positional null — probed against SurrealDB 3.0.5 and
-        // confirmed unusable for this). Instead, when a coalescer is present,
-        // issue them concurrently so the coalescer's own batching (see
-        // `coalesce.rs`) lands them in one round trip.
+        // Gather every filtered endpoint's query up front, one statement each.
+        // When a coalescer is present, issue them concurrently so the
+        // coalescer's own batching (see `coalesce.rs`) lands them in one
+        // round trip.
         let mut queries = Vec::new();
         for ep in &self.edge_patterns {
             for (filter, alias) in [
@@ -36,7 +32,7 @@ impl PatternCompiler {
                 let Some(v_id) = aliases.get(alias) else {
                     continue;
                 };
-                queries.push(format!("RETURN {}[WHERE {filter}]", v_id.to_sql()));
+                queries.push(Self::record_filter_query(&v_id.to_sql(), filter));
             }
         }
         if queries.is_empty() {
@@ -44,24 +40,30 @@ impl PatternCompiler {
         }
 
         match coalescer {
-            Some(c) => {
+            Some(_) => {
                 let futs = queries
                     .into_iter()
-                    .map(|query| c.query(vec![query], 0, Take::Single));
-                let results = futures::future::join_all(futs).await;
-                Ok(results.iter().all(|v| !v.is_null()))
+                    .map(|query| Self::eval_bool_query(db, coalescer, query));
+                Ok(futures::future::try_join_all(futs).await?.into_iter().all(|ok| ok))
             }
             None => {
                 for query in queries {
-                    crate::metrics::record_query();
-                    let result: Option<serde_json::Value> = db.query(&query).await?.take(0)?;
-                    if is_absent_or_null(&result) {
+                    if !Self::eval_bool_query(db, None, query).await? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
         }
+    }
+
+    /// A boolean query for "record `id` currently exists and satisfies
+    /// `filter`". Uses `SELECT ... FROM <id> WHERE` rather than the
+    /// `<id>[WHERE ...]` idiom: since SurrealDB 3.3, a `[WHERE ...]` filter
+    /// applied directly to a single record evaluates to NONE whether or not
+    /// the record passes (see `tests/surrealql_capabilities.rs`).
+    fn record_filter_query(id: &str, filter: &str) -> String {
+        format!("RETURN array::len(SELECT id FROM {id} WHERE {filter}) > 0")
     }
 
     /// Build the `[WHERE ...]` clause for an edge traversal: an optional edge
@@ -322,7 +324,7 @@ impl PatternCompiler {
 
             // For creates (before_state=None): check filter if present
             if let Some(ref filter) = vp.filter {
-                let query = format!("RETURN array::len({vertex_id}[WHERE {filter}]) > 0");
+                let query = Self::record_filter_query(vertex_id, filter);
                 if !Self::eval_bool_query(db, coalescer, query).await? {
                     debug!("check_vertex: vertex-only pattern {vertex_id} does not pass filter");
                     continue;

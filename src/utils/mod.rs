@@ -110,12 +110,6 @@ pub fn row_id_string(row: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// True when a query result is absent or holds SurrealDB NULL/NONE —
-/// the standard "did the filtered RETURN keep this row?" check.
-pub fn is_absent_or_null(v: &Option<serde_json::Value>) -> bool {
-    v.as_ref().is_none_or(serde_json::Value::is_null)
-}
-
 pub fn get_node_id(node: &serde_json::Value, field: &str) -> RecordId {
     let node_id = node.get(field).expect("field not found in node");
     let node_id_map = node_id
