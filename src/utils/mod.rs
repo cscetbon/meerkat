@@ -6,8 +6,8 @@ use surrealdb::types::{Array, RecordId, RecordIdKey, Value};
 /// `Send + Sync` so their futures can be spawned and run concurrently.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Shared exponential-backoff strategy: `base_ms` starting delay, capped at
-/// `max_delay`, jittered, for up to `attempts` tries. Used by `writer::flush`
+/// Shared exponential-backoff strategy: a `base_ms` delay that doubles up to
+/// `max_delay`, jittered, for up to `attempts` tries. `base_ms` must be even. Used by `writer::flush`
 /// and `coalesce::flush`, whose retry *loops* differ enough (a permanent-error
 /// short-circuit in one, none in the other; a second per-statement retry axis
 /// in the other) that only the strategy construction itself is shared.
@@ -17,7 +17,10 @@ pub(crate) fn backoff_strategy(
     attempts: usize,
 ) -> impl Iterator<Item = std::time::Duration> {
     use tokio_retry::strategy::{ExponentialBackoff, jitter};
-    ExponentialBackoff::from_millis(base_ms)
+    // `from_millis` sets the base that is raised to the n-th power, not the
+    // first delay: base 2 doubles, and the factor scales it to `base_ms`.
+    ExponentialBackoff::from_millis(2)
+        .factor(base_ms / 2)
         .max_delay(max_delay)
         .map(jitter)
         .take(attempts)
@@ -133,6 +136,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use surrealdb::types::ToSql;
+
+    #[test]
+    fn backoff_delays_double_from_the_base_up_to_the_cap() {
+        let ceilings = [500, 1000, 2000, 4000, 4000].map(std::time::Duration::from_millis);
+        // Jitter draws each delay uniformly from zero to its ceiling, so the
+        // largest of many samples sits close to that ceiling.
+        let mut largest = [std::time::Duration::ZERO; 5];
+        for _ in 0..200 {
+            let delays = backoff_strategy(500, std::time::Duration::from_secs(4), 5);
+            for (max, delay) in largest.iter_mut().zip(delays) {
+                *max = (*max).max(delay);
+            }
+        }
+        for (max, ceiling) in largest.into_iter().zip(ceilings) {
+            assert!(
+                max <= ceiling && max > ceiling / 2,
+                "largest delay {max:?} is not just under {ceiling:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_get_node_id_with_string_value() {
