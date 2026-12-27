@@ -71,20 +71,11 @@ pub fn get_relations(input: &str) -> Result<Vec<String>, String> {
 fn json_to_value(v: &serde_json::Value) -> Value {
     match v {
         serde_json::Value::String(s) => Value::String(s.clone()),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else {
-                Value::String(n.to_string())
-            }
-        }
+        serde_json::Value::Number(n) if let Some(i) = n.as_i64() => Value::Number(i.into()),
+        serde_json::Value::Number(n) => Value::String(n.to_string()),
         serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Object(map) => {
-            if let Some((k, v)) = map.iter().next() {
-                Value::RecordId(RecordId::new(k.as_str(), json_to_key(v)))
-            } else {
-                Value::None
-            }
+        serde_json::Value::Object(map) if let Some((k, v)) = map.iter().next() => {
+            Value::RecordId(RecordId::new(k.as_str(), json_to_key(v)))
         }
         _ => Value::None,
     }

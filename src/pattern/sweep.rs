@@ -42,7 +42,7 @@ impl PatternCompiler {
     /// Render `predicate` as a standalone `WHERE` clause (leading space,
     /// keyword included), or an empty string when there's no predicate.
     pub(crate) fn where_clause(predicate: Option<&str>) -> String {
-        predicate.map(|p| format!(" WHERE {p}")).unwrap_or_default()
+        predicate.map_or_default(|p| format!(" WHERE {p}"))
     }
 
     /// Load the per-pattern checkpoint from the database.
@@ -255,27 +255,24 @@ impl PatternCompiler {
                 let futs: Vec<_> = rows
                     .into_iter()
                     .map(|mut row| async move {
-                        if skip_already_reported {
-                            let ids = row
-                                .get("in")
-                                .and_then(|v| v.as_str())
-                                .zip(row.get("out").and_then(|v| v.as_str()));
-                            if let Some((in_id, out_id)) = ids {
-                                // Recovers (from, to) from the stored edge's own
-                                // (in, out) — `relate_endpoints` is self-inverse,
-                                // so this is the exact reverse of how the write
-                                // path derived (in, out) from (from, to).
-                                let (from_id, to_id) = action.relate_endpoints(in_id, out_id);
-                                let aliases = HashMap::from([
-                                    (action.from_alias.clone(), parse_record_id(from_id)),
-                                    (action.to_alias.clone(), parse_record_id(to_id)),
-                                ]);
-                                let key = self.match_key_from_ids(&aliases);
-                                // Claims the key; defensively reports anything
-                                // live/catch_up missed.
-                                if !self.mark_reported(db, coalescer, &key).await? {
-                                    return Ok(None);
-                                }
+                        if skip_already_reported
+                            && let Some(in_id) = row.get("in").and_then(|v| v.as_str())
+                            && let Some(out_id) = row.get("out").and_then(|v| v.as_str())
+                        {
+                            // Recovers (from, to) from the stored edge's own
+                            // (in, out) — `relate_endpoints` is self-inverse,
+                            // so this is the exact reverse of how the write
+                            // path derived (in, out) from (from, to).
+                            let (from_id, to_id) = action.relate_endpoints(in_id, out_id);
+                            let aliases = HashMap::from([
+                                (action.from_alias.clone(), parse_record_id(from_id)),
+                                (action.to_alias.clone(), parse_record_id(to_id)),
+                            ]);
+                            let key = self.match_key_from_ids(&aliases);
+                            // Claims the key; defensively reports anything
+                            // live/catch_up missed.
+                            if !self.mark_reported(db, coalescer, &key).await? {
+                                return Ok(None);
                             }
                         }
                         if let Some(obj) = row.as_object_mut() {

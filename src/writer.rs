@@ -139,18 +139,13 @@ pub(crate) async fn flush(
         }
         match query.await {
             Ok(r) => break r,
+            Err(e) if !is_permanent(&e) && let Some(delay) = strategy.next() => {
+                tokio::time::sleep(delay).await;
+            }
+            // Permanent error, or out of retries.
             Err(e) => {
-                if is_permanent(&e) {
-                    error!("Batch write failed ({} statements): {e}", stmts.len());
-                    return;
-                }
-                match strategy.next() {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => {
-                        error!("Batch write failed ({} statements): {e}", stmts.len());
-                        return;
-                    }
-                }
+                error!("Batch write failed ({} statements): {e}", stmts.len());
+                return;
             }
         }
     };

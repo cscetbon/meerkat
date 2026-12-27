@@ -173,7 +173,7 @@ pub(crate) fn handle_timestamp(content: &mut serde_json::Value) {
 fn resolve_path(path: &str, variables: &HashMap<String, String>) -> String {
     let p = variables.get(path).map_or(path, String::as_str);
     if let Some(rest) = p.strip_prefix('~')
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = std::env::home_dir()
     {
         return format!("{}{rest}", home.display());
     }

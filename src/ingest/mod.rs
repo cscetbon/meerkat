@@ -265,8 +265,7 @@ impl CompiledProgram {
         debug!("source code:\n{source_code}");
 
         let filter_line = filter_condition
-            .map(|filter| format!("\nif !({filter}) {{ abort }}"))
-            .unwrap_or_default();
+            .map_or_default(|filter| format!("\nif !({filter}) {{ abort }}"));
         let code = format!("msg = .msg\ndel(.msg){filter_line}\n{source_code}");
 
         let source_code = code.lines()

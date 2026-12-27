@@ -185,25 +185,23 @@ async fn flush(db: &Surreal<Any>, mut batch: Vec<Job>, fail_attempts: &std::sync
 
         let mut response = match result {
             Ok(r) => r,
-            Err(e) => match strategy.next() {
-                Some(delay) => {
-                    debug!("coalesced batch of {} jobs failed, retrying: {e}", batch.len());
-                    tokio::time::sleep(delay).await;
-                    continue;
+            Err(e) if let Some(delay) = strategy.next() => {
+                debug!("coalesced batch of {} jobs failed, retrying: {e}", batch.len());
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            Err(e) => {
+                error!(
+                    "coalesced batch of {} jobs failed after retries, \
+                     answering empty: {e}",
+                    batch.len()
+                );
+                // Every caller must be answered, or its future hangs forever.
+                for job in batch {
+                    let _ = job.reply.send(empty_for(job.take));
                 }
-                None => {
-                    error!(
-                        "coalesced batch of {} jobs failed after retries, \
-                         answering empty: {e}",
-                        batch.len()
-                    );
-                    // Every caller must be answered, or its future hangs forever.
-                    for job in batch {
-                        let _ = job.reply.send(empty_for(job.take));
-                    }
-                    return;
-                }
-            },
+                return;
+            }
         };
 
         // Per-statement failures live inside an otherwise-Ok response. Answer
